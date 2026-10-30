@@ -77,6 +77,22 @@ def test_origin_normalization():
     assert normalize_origin("https://EXAMPLE.com:443/path/") == "https://example.com"
 
 
+@pytest.mark.parametrize("host", [
+    "127.1", "0x7f.0.0.1", "0177.0.0.1", "127.0.1", "127.000.000.001",
+    "127.0.0.0x1", "127.1.", "0x8.0x8.0x8.0x8", "010.010.010.010", "8.8.2056",
+    "example.123", "example.0x7f", "example.0x",
+])
+def test_noncanonical_numeric_origins_are_rejected(host):
+    with pytest.raises(ValueError):
+        normalize_origin("https://" + host)
+
+
+@pytest.mark.parametrize("host", ["8.8.8.8", "1.1.1.1", "example.com", "api2.example.com",
+                                 "127.1.example.com", "0x7f.example.com"])
+def test_public_canonical_ip_and_domain_origins_are_preserved(host):
+    assert normalize_origin("https://" + host) == "https://" + host
+
+
 @pytest.mark.parametrize("value", ["//evil.test/x", "https://evil.test/x", "/api/../token", "/api/%2e%2e/token",
                                     "/api\\evil", "/api/user#secret", "api/user", "/api/\nuser"])
 def test_unsafe_request_paths_rejected(value):

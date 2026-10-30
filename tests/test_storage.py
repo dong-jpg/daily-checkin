@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pytest
 
 from daily_checkin.models import Observation, SiteConfig
@@ -44,6 +46,42 @@ def test_retry_after_is_respected(store):
     store.record_result("test", "7", "2026-10-30", Observation("rate_limited", retry_after=3600), 1001)
     assert not store.begin_attempt("test", "7", "2026-10-30", 3000)
     assert store.begin_attempt("test", "7", "2026-10-30", 4602)
+
+
+def test_retry_after_survives_midnight_and_restart(store, tmp_path):
+    before_midnight = datetime(2026, 10, 30, 23, 59, tzinfo=timezone.utc).timestamp()
+    assert store.begin_attempt("test", "7", "2026-10-30", before_midnight)
+    store.record_result("test", "7", "2026-10-30", Observation("rate_limited", retry_after=3600),
+                        before_midnight + 1)
+    restarted = Store(tmp_path)
+    assert not restarted.begin_attempt("test", "7", "2026-10-31", before_midnight + 61)
+    assert restarted.receipt("test", "7", "2026-10-31") is None
+    assert not restarted.begin_attempt("test", "7", "2026-10-31", before_midnight + 3600)
+    assert restarted.begin_attempt("test", "7", "2026-10-31", before_midnight + 3601)
+    assert restarted.receipt("test", "7", "2026-10-31")["attempts"] == 1
+
+
+def test_today_observation_does_not_mask_previous_day_cooldown(store):
+    store.record_result("test", "7", "2026-10-30", Observation("rate_limited", retry_after=3600), 1000)
+    store.record_result("test", "7", "2026-10-31", Observation("due"), 1100)
+    assert not store.begin_attempt("test", "7", "2026-10-31", 1101)
+    assert store.receipt("test", "7", "2026-10-31")["attempts"] == 0
+    assert store.begin_attempt("test", "7", "2026-10-31", 4600)
+
+
+def test_previous_day_cooldown_is_scoped_to_site_and_uid(store):
+    store.upsert_sites([SiteConfig("other", "Other", "https://other.example.com", expected_uid="7")])
+    store.record_result("other", "7", "2026-10-30", Observation("rate_limited", retry_after=3600), 1000)
+    store.record_result("test", "old", "2026-10-30", Observation("rate_limited", retry_after=3600), 1000)
+    assert store.begin_attempt("test", "7", "2026-10-31", 1100)
+
+
+def test_daily_attempt_limit_resets_after_previous_day_cooldown(store):
+    for now in (1000, 2000, 3000):
+        assert store.begin_attempt("test", "7", "2026-10-30", now)
+        store.record_result("test", "7", "2026-10-30", Observation("failed"), now + 1)
+    assert store.begin_attempt("test", "7", "2026-10-31", 3600)
+    assert store.receipt("test", "7", "2026-10-31")["attempts"] == 1
 
 
 def test_updates_increment_version_and_reject_sensitive_fields(store):
@@ -93,3 +131,25 @@ def test_observation_preserves_attempt_count(store):
     store.record_result("test", "7", "2026-10-30", Observation("uncertain"), 1001)
     store.record_result("test", "7", "2026-10-30", Observation("already"), 1002)
     assert store.receipt("test", "7", "2026-10-30")["attempts"] == 1
+
+
+def test_preflight_failure_counts_without_creating_pending(store):
+    store.record_preflight_failure("test", "7", "2026-10-30", Observation("failed"), 1000)
+    row = store.receipt("test", "7", "2026-10-30")
+    assert row["state"] == "failed" and row["attempts"] == 1
+    assert not store.can_attempt("test", "7", "2026-10-30", 1599)
+    assert store.can_attempt("test", "7", "2026-10-30", 1601)
+
+
+def test_preflight_failure_never_clears_ambiguous_mutation(store):
+    store.begin_attempt("test", "7", "2026-10-30", 1000)
+    store.record_preflight_failure("test", "7", "2026-10-30", Observation("failed"), 1001)
+    assert store.receipt("test", "7", "2026-10-30")["state"] == "pending"
+
+
+def test_atomic_claim_rechecks_config_version_and_enabled(store):
+    version = store.get_site("test").version
+    store.update_site("test", solver="pigeon")
+    assert not store.begin_attempt("test", "7", "2026-10-30", 1000, expected_version=version)
+    store.update_site("test", enabled=False)
+    assert not store.begin_attempt("test", "7", "2026-10-30", 1000)

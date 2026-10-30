@@ -109,8 +109,11 @@ Store(data_dir: Path) creates private SQLite. Methods:
   expected_uid is set only through bind_identity; increments version)
 - bind_identity(id, uid: str) -> SiteConfig (reject existing mismatched UID)
 - receipt(site_id, uid, day) -> dict | None
-- begin_attempt(site_id, uid, day, now: float) -> bool (atomic; refuses terminal,
+- begin_attempt(site_id, uid, day, now: float, *, expected_version: int | None = None) -> bool (atomic; refuses terminal,
   pending/uncertain, or attempt limit/cooldown; persists pending)
+- can_attempt(site_id, uid, day, now: float) -> bool (read-only daily cap and cross-day cooldown check)
+- record_preflight_failure(site_id, uid, day, observation, now: float) -> None
+  (counts transient read/solver failures without manufacturing an uncertain mutation)
 - record_result(site_id, uid, day, observation: Observation, now: float) -> None
   (preserves attempt count; tracks last attempt and retry_after)
 - latest_results() -> dict[str, dict]; last results for UI, no credentials

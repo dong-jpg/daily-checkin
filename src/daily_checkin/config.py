@@ -27,6 +27,10 @@ def normalize_origin(value: str) -> str:
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
+        # WHATWG treats a numeric final label as IPv4, including octal/hex and
+        # shortened forms that ipaddress deliberately does not accept.
+        if re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", host.rsplit(".", 1)[-1]):
+            raise ValueError("Noncanonical numeric site origins are not accepted") from None
         if not re.fullmatch(r"[a-z0-9.-]+", host) or ".." in host:
             raise ValueError("Invalid site hostname")
     else:
