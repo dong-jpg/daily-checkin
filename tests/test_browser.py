@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import Response
+from playwright.sync_api import BrowserType, Response
 
 from daily_checkin.config import validate_request_path
 from daily_checkin.models import Challenge, CheckinError, HttpResponse, SiteConfig
@@ -26,6 +26,17 @@ SECRET = "synthetic-do-not-return-this"
 def browser_module():
     assert importlib.util.find_spec("daily_checkin.browser") is not None, "Browser boundary not implemented"
     return importlib.import_module("daily_checkin.browser")
+
+
+class FakeFrame:
+    def __init__(self, page, *, parent_frame=None, url=None):
+        self.page = page
+        self.parent_frame = parent_frame
+        self._url = url
+
+    @property
+    def url(self):
+        return self._url or self.page.url
 
 
 class FakePage:
@@ -43,7 +54,8 @@ class FakePage:
         self.controls = []
         self.navigations = []
         self.waits = []
-        self.main_frame = object()
+        self.main_frame = FakeFrame(self)
+        self.context = None
         self.goto_error = None
         self.goto_hook = None
         self.wait_hook = None
@@ -63,7 +75,7 @@ class FakePage:
             request = FakeRequest(self, payload["origin"] + payload["path"], payload["method"],
                                   payload["request_nonce"])
             route = FakeRoute(request)
-            for handler in self.routes:
+            for handler in self.routes or (self.context.routes if self.context else []):
                 handler(route)
             assert route.action == "continue"
         return self.result
@@ -389,10 +401,16 @@ class FakeContext:
     def __init__(self, runtime):
         self.runtime = runtime
         self.pages = [FakePage("about:blank")]
+        self.pages[0].context = self
         self.closed = False
+        self.routes = []
+
+    def route(self, pattern, handler):
+        self.routes.append(handler)
 
     def new_page(self):
         page = FakePage("about:blank")
+        page.context = self
         page.wait_hook = self.runtime.advance
         if self.runtime.new_page_hook:
             self.runtime.new_page_hook(page)
@@ -738,8 +756,10 @@ def test_popup_login_callback_is_never_adopted(monkeypatch):
 
 @contextmanager
 def fixture_server(*, family="newapi", redirect=False, delay=0, html_challenge=False, retry_after=None,
-                   native_jwt=None, foreign_origin=None, agent_flow=False):
-    state = SimpleNamespace(calls=[], posts=0, authenticated=True, identity_redirect=redirect)
+                   native_jwt=None, foreign_origin=None, agent_flow=False, popup_form=None,
+                   post_callback_identity_failures=0):
+    state = SimpleNamespace(calls=[], posts=0, verification_posts=0, authenticated=True, identity_redirect=redirect,
+                            callback_calls=0, post_callback_identity_requests=0)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -759,11 +779,18 @@ def fixture_server(*, family="newapi", redirect=False, delay=0, html_challenge=F
         def do_GET(self):
             state.calls.append(("GET", self.path, self.headers.get("Authorization"),
                                 self.headers.get("New-Api-User")))
+            if self.path == "/verification-frame":
+                return self.send(200, """<!doctype html><script>
+                fetch('/cdn-cgi/challenge-platform/fixture', {method:'POST'})
+                .then(response => {parent.frameVerificationStatus = response.status;})
+                .catch(() => {parent.frameVerificationStatus = null;});
+                </script>""", "text/html")
             if agent_flow and self.path == "/api/user/logout":
                 state.authenticated = False
                 return self.send(200, '{"success":true}')
             if agent_flow and self.path.startswith("/api/oauth/github?"):
                 state.authenticated = True
+                state.callback_calls += 1
                 return self.send(200, json.dumps({"success": True, "data": {"id": "7", "checked_in": True,
                                                                           "access_token": SECRET}}))
             if self.path in {"/console/personal", "/login"}:
@@ -780,6 +807,12 @@ def fixture_server(*, family="newapi", redirect=False, delay=0, html_challenge=F
                 Storage.prototype.getItem = function(key) {window.storageReads.push(key);return getItem.call(this,key)};
                 fetch('/api/user/checkin', {method:'POST'}).catch(() => {});
                 </script></body></html>"""
+                if popup_form:
+                    method, path = popup_form
+                    form = (f'<form method="{method}" action="{path}" target="_blank">'
+                            '<input type="hidden" name="code" value="synthetic">'
+                            '<button>Popup boundary probe</button></form>')
+                    html = html.replace("</body>", form + "</body>")
                 if agent_flow and self.path == "/login":
                     button = """<button onclick="fetch('/api/oauth/github?code=synthetic').then(r=>r.json())
                     .then(()=>{location.href='/console/personal'})">GitHub</button>"""
@@ -812,6 +845,10 @@ def fixture_server(*, family="newapi", redirect=False, delay=0, html_challenge=F
                     html = html.replace("</body>", script + "</body>")
                 return self.send(200, html, "text/html")
             if self.path.startswith("/api/user/self") or self.path.startswith("/api/v1/auth/me"):
+                if agent_flow and state.callback_calls:
+                    state.post_callback_identity_requests += 1
+                    if state.post_callback_identity_requests <= post_callback_identity_failures:
+                        return self.send(401, '{"success":false}')
                 if agent_flow and not state.authenticated:
                     return self.send(401, '{"success":false}')
                 if html_challenge:
@@ -832,6 +869,9 @@ def fixture_server(*, family="newapi", redirect=False, delay=0, html_challenge=F
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path.startswith("/cdn-cgi/challenge-platform/"):
+                state.verification_posts += 1
+                return self.send(200, '{"fixture_verification":true}')
             state.posts += 1
             state.calls.append(("POST", self.path, self.headers.get("Authorization"),
                                 self.headers.get("New-Api-User")))
@@ -889,7 +929,8 @@ def test_real_chromium_request_abort_has_a_bounded_timeout(tmp_path):
                 instance.request("GET", SITE.user_path)
             assert str(caught.value) == "Browser request timed out"
             assert time.monotonic() - started < 2
-            assert sum(call[1] == SITE.user_path for call in state.calls) == 1
+            # The deadline can abort before TCP dispatch; neither case permits a retry.
+            assert sum(call[1] == SITE.user_path for call in state.calls) <= 1
 
 
 @pytest.mark.parametrize("path", ["/login", "/api/oauth/github?code=synthetic", "/api/oauth/linuxdo?code=synthetic"])
@@ -1152,3 +1193,412 @@ def test_real_chromium_agentrouter_fresh_flow_logs_out_before_login_without_clea
             assert instance.page.evaluate("""() => sessionStorage.getItem('__dailyCheckinFreshAttempt') === null &&
                 sessionStorage.getItem('__dailyCheckinFreshEvidence') === null""")
             assert state.posts == 0
+
+
+@pytest.mark.parametrize("method,path", [("POST", "/api/user/checkin"), ("GET", "/api/oauth/github")])
+def test_real_chromium_blocks_initial_popup_requests_before_server_dispatch(tmp_path, method, path):
+    with fixture_server(popup_form=(method, path)) as (origin, state):
+        with browser_module().BrowserFactory(tmp_path, allow_test_localhost=True).open(replace(SITE, origin=origin)) as instance:
+            instance.page.get_by_role("button", name="Popup boundary probe", exact=True).click(timeout=2000)
+            instance.page.wait_for_timeout(250)
+            assert state.posts == 0
+            assert not any(call[1].partition("?")[0] == path for call in state.calls)
+
+
+def test_context_guard_is_installed_before_page_creation_and_rejects_unknown_pages(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+
+    def prepare(page):
+        assert page.context.routes, "Context guard must precede page creation and navigation"
+
+    runtime.new_page_hook = prepare
+    with browser_module().BrowserFactory(tmp_path).open(SITE) as instance:
+        guard = runtime.contexts[0].routes[0]
+        for frame in (None, FakePage().main_frame):
+            request = FakeRequest(instance.page, SITE.origin + SITE.checkin_path, "POST", marker="synthetic")
+            request.frame = frame
+            route = FakeRoute(request)
+            guard(route)
+            assert route.action == "abort"
+
+
+def test_fresh_login_waits_for_asynchronously_mounted_exact_provider_control(monkeypatch):
+    instance, page = fresh_transport(monkeypatch, callback={"success": True, "data": {"id": "7", "checked_in": True}})
+    control = page.controls.pop()
+    advance = page.wait_hook
+
+    def mount_control():
+        advance()
+        page.controls[:] = [control]
+
+    page.wait_hook = mount_control
+    assert instance.fresh_login("github").data["data"]["checked_in"] is True
+    assert len(page.waits) >= 1 and control["clicks"] == 1
+    assert sum(payload.get("path") == "/api/user/logout" for _, payload in page.evaluations) == 1
+
+
+def test_missing_provider_control_wait_is_bounded_without_clicks_or_callback_replay(monkeypatch):
+    instance, page = fresh_transport(monkeypatch)
+    page.controls.clear()
+    with pytest.raises(CheckinError) as caught:
+        instance.fresh_login("github")
+    assert caught.value.state == "needs_login"
+    assert 0 < len(page.waits) <= 120
+    assert 0 < browser_module().time.monotonic() <= 30.001
+    assert sum(payload.get("path") == "/api/user/logout" for _, payload in page.evaluations) == 1
+
+
+def test_provider_wait_rechecks_origin_before_clicking_newly_visible_controls(monkeypatch):
+    instance, page = fresh_transport(monkeypatch)
+    control = page.controls.pop()
+    advance = page.wait_hook
+
+    def provider_consent_became_visible():
+        advance()
+        page.url = "https://github.com/login/oauth/authorize?code=synthetic"
+        page.controls.append(control)
+
+    page.wait_hook = provider_consent_became_visible
+    with pytest.raises(CheckinError) as caught:
+        instance.fresh_login("github")
+    assert caught.value.state == "needs_login"
+    assert len(page.waits) == 1 and not control.get("clicks")
+
+
+def test_provider_wait_rejects_controls_that_become_ambiguous(monkeypatch):
+    instance, page = fresh_transport(monkeypatch)
+    first = page.controls.pop()
+    second = {"role": "link", "name": "GitHub"}
+    advance = page.wait_hook
+
+    def mount_ambiguous_controls():
+        advance()
+        page.controls[:] = [first, second]
+
+    page.wait_hook = mount_ambiguous_controls
+    with pytest.raises(CheckinError) as caught:
+        instance.fresh_login("github")
+    assert caught.value.state == "needs_login"
+    assert len(page.waits) == 1 and not first.get("clicks") and not second.get("clicks")
+
+
+def challenge_identity_response():
+    return {"status": 403, "data": None, "content_type": "text/html",
+            "headers": {"cf-mitigated": "challenge"}}
+
+
+def test_headed_login_keeps_window_open_during_human_verification(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+
+    def prepare(page):
+        page.result = challenge_identity_response()
+        advance = page.wait_hook
+
+        def user_completes_verification():
+            assert not page.closed and not page.context.closed
+            advance()
+            page.result = {"status": 200, "data": {"success": True, "data": {"id": "7"}},
+                           "content_type": "application/json", "headers": {}}
+
+        page.wait_hook = user_completes_verification
+
+    runtime.new_page_hook = prepare
+    assert browser_module().BrowserFactory(tmp_path).login(SITE, timeout=2).uid == "7"
+    assert len(runtime.contexts[0].pages[-1].waits) == 1
+    assert runtime.contexts[0].closed
+
+
+def test_headed_verification_wait_is_bounded_by_login_timeout(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+    runtime.new_page_hook = lambda page: setattr(page, "result", challenge_identity_response())
+    with pytest.raises(CheckinError) as caught:
+        browser_module().BrowserFactory(tmp_path).login(SITE, timeout=1)
+    assert caught.value.state == "needs_login"
+    assert str(caught.value) == "Login was not confirmed before the timeout"
+    assert 0 < len(runtime.contexts[0].pages[-1].waits) <= 4
+    assert runtime.contexts[0].closed
+
+
+def test_headed_verification_wait_stops_on_user_window_close(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+
+    def prepare(page):
+        page.result = challenge_identity_response()
+        page.wait_hook = lambda: page.close()
+
+    runtime.new_page_hook = prepare
+    with pytest.raises(CheckinError) as caught:
+        browser_module().BrowserFactory(tmp_path).login(SITE, timeout=2)
+    assert caught.value.state == "needs_login"
+    assert len(runtime.contexts[0].pages[-1].evaluations) == 1
+
+
+def test_wrong_uid_after_human_verification_is_terminal_without_more_waits(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+
+    def prepare(page):
+        page.result = challenge_identity_response()
+        advance = page.wait_hook
+
+        def wrong_account():
+            advance()
+            page.result = {"status": 200, "data": {"success": True, "data": {"id": "8"}},
+                           "content_type": "application/json", "headers": {}}
+
+        page.wait_hook = wrong_account
+
+    runtime.new_page_hook = prepare
+    with pytest.raises(CheckinError) as caught:
+        browser_module().BrowserFactory(tmp_path).login(SITE, timeout=2)
+    assert caught.value.state == "identity_mismatch"
+    assert len(runtime.contexts[0].pages[-1].waits) == 1
+
+
+@pytest.mark.parametrize("response,state", [
+    ({"status": 403, "data": {}, "content_type": "application/json"}, "unsupported"),
+    ({"status": 429, "data": {}, "content_type": "application/json"}, "rate_limited"),
+])
+def test_headed_login_does_not_hide_non_verification_failures(tmp_path, monkeypatch, response, state):
+    runtime = install_runtime(monkeypatch)
+    runtime.new_page_hook = lambda page: setattr(page, "result", response)
+    with pytest.raises(CheckinError) as caught:
+        browser_module().BrowserFactory(tmp_path).login(SITE, timeout=2)
+    assert caught.value.state == state
+    assert not runtime.contexts[0].pages[-1].waits
+
+
+def test_headless_identity_wait_does_not_enable_human_verification(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+    runtime.new_page_hook = lambda page: setattr(page, "result", challenge_identity_response())
+    with browser_module().BrowserFactory(tmp_path).open(SITE) as instance:
+        with pytest.raises(CheckinError) as caught:
+            instance._wait_identity(1)
+        assert caught.value.state == "needs_verification"
+        assert not instance.page.waits
+
+
+CF_ORIGIN = "https://challenges.cloudflare.com"
+CF_PATH = "/cdn-cgi/challenge-platform/fixture"
+
+
+@pytest.mark.parametrize("frame_kind,url,expected", [
+    ("main", SITE.origin + CF_PATH, "continue"),
+    ("cf_iframe", CF_ORIGIN + CF_PATH, "continue"),
+    ("foreign_page", CF_ORIGIN + CF_PATH, "abort"),
+    ("foreign_frame", CF_ORIGIN + CF_PATH, "abort"),
+    ("detached_frame", CF_ORIGIN + CF_PATH, "abort"),
+    ("main", SITE.origin + "/api/user/checkin", "abort"),
+    ("main", SITE.origin + "/api/checkin", "abort"),
+    ("main", SITE.origin + "/api/oauth/bind", "abort"),
+    ("main", SITE.origin + "/api/user/register", "abort"),
+    ("main", SITE.origin + "/cdn-cgi/challenge-platform-evil/fixture", "abort"),
+    ("main", SITE.origin + "/cdn-cgi/challenge-platform/%2e%2e/%2e%2e/api/checkin", "abort"),
+    ("cf_iframe", "https://challenges.cloudflare.com.evil.example" + CF_PATH, "abort"),
+    ("cf_iframe", "http://challenges.cloudflare.com" + CF_PATH, "abort"),
+    ("cf_iframe", CF_ORIGIN + "/api/checkin", "abort"),
+])
+def test_human_verification_posts_have_an_origin_path_and_owned_frame_allowlist(frame_kind, url, expected):
+    page = FakePage(SITE.origin + SITE.login_path)
+    instance = transport(page=page)
+    instance._login_mode = instance._human_interactive = True
+    request = FakeRequest(page, url, "POST")
+    if frame_kind == "cf_iframe":
+        request.frame = FakeFrame(page, parent_frame=page.main_frame, url=CF_ORIGIN + "/frame")
+    elif frame_kind == "foreign_page":
+        request.frame = FakePage(CF_ORIGIN + "/frame").main_frame
+    elif frame_kind == "foreign_frame":
+        request.frame = FakeFrame(page, parent_frame=page.main_frame, url="https://other.example/frame")
+    elif frame_kind == "detached_frame":
+        request.frame = FakeFrame(page, url=CF_ORIGIN + "/frame")
+    route = FakeRoute(request)
+    page.routes[0](route)
+    assert route.action == expected
+
+
+@pytest.mark.parametrize("human,login,method", [
+    (False, True, "POST"),
+    (False, False, "POST"),
+    (True, False, "POST"),
+    (True, True, "PUT"),
+    (True, True, "DELETE"),
+])
+def test_verification_allowance_does_not_apply_to_headless_or_other_methods(human, login, method):
+    page = FakePage(SITE.origin + SITE.login_path)
+    instance = transport(page=page)
+    instance._human_interactive, instance._login_mode = human, login
+    route = FakeRoute(FakeRequest(page, SITE.origin + CF_PATH, method))
+    page.routes[0](route)
+    assert route.action == "abort"
+
+
+def test_real_chromium_human_protocol_fixture_allows_verification_but_not_checkin(tmp_path):
+    with fixture_server() as (origin, state):
+        with browser_module().BrowserFactory(tmp_path, allow_test_localhost=True).open(replace(SITE, origin=origin)) as instance:
+            instance._human_interactive = instance._login_mode = True
+            status = instance.page.evaluate("""async () => {
+                try {return (await fetch('/cdn-cgi/challenge-platform/fixture', {method:'POST'})).status;}
+                catch {return null;}
+            }""")
+            assert status == 200 and state.verification_posts == 1
+            instance.page.evaluate("""() => {
+                const frame = document.createElement('iframe');
+                frame.src = '/verification-frame'; document.body.appendChild(frame);
+            }""")
+            instance.page.wait_for_function("window.frameVerificationStatus !== undefined", timeout=3000)
+            assert instance.page.evaluate("window.frameVerificationStatus") == 200
+            assert state.verification_posts == 2
+            assert instance.page.evaluate("""async () => {
+                try {await fetch('/api/user/checkin', {method:'POST'});return false;}
+                catch {return true;}
+            }""")
+            assert state.posts == 0
+
+
+@pytest.mark.parametrize("transient", ["unauthorized", "navigation"])
+def test_fresh_receipt_survives_temporary_post_callback_identity_errors(monkeypatch, transient):
+    instance, page = fresh_transport(monkeypatch, callback={"success": True, "data": {"id": "7", "checked_in": True}})
+    callback = page.controls[0]["action"]
+    good_response = page.result
+    advance = page.wait_hook
+
+    def delayed_auth_state():
+        callback()
+        if transient == "unauthorized":
+            page.result = {"status": 401, "data": {"success": False}, "content_type": "application/json"}
+        else:
+            page.error = RuntimeError("Execution context was destroyed during navigation: " + SECRET)
+
+    def auth_state_settles():
+        advance()
+        page.error = None
+        page.result = good_response
+
+    page.controls[0]["action"], page.wait_hook = delayed_auth_state, auth_state_settles
+    response = instance.fresh_login("github")
+    assert response.data["data"]["checked_in"] is True
+    assert len(page.waits) == 1 and page.controls[0]["clicks"] == 1
+    assert sum(payload.get("path") == "/api/user/logout" for _, payload in page.evaluations) == 1
+    assert sum(payload.get("path") == SITE.user_path for _, payload in page.evaluations) == 3
+    assert SECRET not in repr(response)
+
+
+def test_fresh_uid_confirmation_retries_stop_at_original_deadline(monkeypatch):
+    instance, page = fresh_transport(monkeypatch, callback={"success": True, "data": {"id": "7", "checked_in": True}})
+    callback = page.controls[0]["action"]
+
+    def auth_never_settles():
+        callback()
+        page.result = {"status": 401, "data": {}, "content_type": "application/json"}
+
+    page.controls[0]["action"] = auth_never_settles
+    with pytest.raises(CheckinError) as caught:
+        instance.fresh_login("github")
+    assert caught.value.state == "needs_login"
+    assert 0 < len(page.waits) <= 120 and browser_module().time.monotonic() <= 30.001
+    assert page.controls[0]["clicks"] == 1
+    assert sum(payload.get("path") == "/api/user/logout" for _, payload in page.evaluations) == 1
+
+
+def test_fresh_uid_confirmation_timeout_uses_remaining_deadline(monkeypatch):
+    instance, page = fresh_transport(monkeypatch, callback={"success": True, "data": {"id": "7", "checked_in": True}})
+    callback = page.controls[0]["action"]
+
+    def callback_near_deadline():
+        callback()
+        browser_module().time.now = 29.9
+
+    page.controls[0]["action"] = callback_near_deadline
+    assert instance.fresh_login("github").data["data"]["checked_in"] is True
+    identity_calls = [payload for _, payload in page.evaluations if payload.get("path") == SITE.user_path]
+    assert 0 < identity_calls[-1]["timeout"] <= 101
+
+
+def test_fresh_confirmation_never_retries_a_uid_mismatch_after_transient_auth(monkeypatch):
+    instance, page = fresh_transport(monkeypatch, callback={"success": True, "data": {"id": "7", "checked_in": True}})
+    callback = page.controls[0]["action"]
+    advance = page.wait_hook
+
+    def callback_before_auth():
+        callback()
+        page.result = {"status": 401, "data": {}, "content_type": "application/json"}
+
+    def wrong_auth_appears():
+        advance()
+        page.result = {"status": 200, "data": {"success": True, "data": {"id": "8"}},
+                       "content_type": "application/json"}
+
+    page.controls[0]["action"], page.wait_hook = callback_before_auth, wrong_auth_appears
+    with pytest.raises(CheckinError) as caught:
+        instance.fresh_login("github")
+    assert caught.value.state == "identity_mismatch"
+    assert len(page.waits) == 1 and page.controls[0]["clicks"] == 1
+    assert sum(payload.get("path") == "/api/user/logout" for _, payload in page.evaluations) == 1
+
+
+@pytest.mark.parametrize("status,state", [(403, "unsupported"), (429, "rate_limited")])
+def test_fresh_confirmation_does_not_retry_non_transient_api_failures(monkeypatch, status, state):
+    instance, page = fresh_transport(monkeypatch, callback={"success": True, "data": {"id": "7", "checked_in": True}})
+    callback = page.controls[0]["action"]
+
+    def terminal_auth_failure():
+        callback()
+        page.result = {"status": status, "data": {}, "content_type": "application/json"}
+
+    page.controls[0]["action"] = terminal_auth_failure
+    with pytest.raises(CheckinError) as caught:
+        instance.fresh_login("github")
+    assert caught.value.state == state
+    assert not page.waits and page.controls[0]["clicks"] == 1
+
+
+def test_real_chromium_retains_page_local_receipt_until_delayed_identity_is_verified(tmp_path, monkeypatch):
+    def evicted_body(self):
+        raise RuntimeError("Synthetic response eviction")
+
+    monkeypatch.setattr(Response, "body", evicted_body)
+    with fixture_server(agent_flow="fetch", post_callback_identity_failures=1) as (origin, state):
+        site = replace(AGENT_SITE, origin=origin)
+        with browser_module().BrowserFactory(tmp_path, allow_test_localhost=True).open(site) as instance:
+            response = instance.fresh_login("github")
+            assert response.data["data"] == {"id": "7", "checked_in": True}
+            assert state.callback_calls == 1 and state.post_callback_identity_requests == 2
+            assert sum(call[1] == "/api/user/logout" for call in state.calls) == 1
+            assert state.posts == 0
+
+
+def test_factory_explicitly_enables_chromium_sandbox(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+    with browser_module().BrowserFactory(tmp_path).open(SITE):
+        pass
+    assert runtime.launches[0][1].get("chromium_sandbox") is True
+
+
+def test_real_chromium_launch_does_not_disable_the_sandbox(tmp_path, monkeypatch):
+    launch = BrowserType.launch_persistent_context
+
+    def inspectable_launch(self, *args, **kwargs):
+        kwargs["args"] = [*kwargs.get("args", []), "--enable-automation"]
+        return launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(BrowserType, "launch_persistent_context", inspectable_launch)
+    with fixture_server() as (origin, _):
+        with browser_module().BrowserFactory(tmp_path, allow_test_localhost=True).open(replace(SITE, origin=origin)) as instance:
+            session = instance.page.context.new_cdp_session(instance.page)
+            try:
+                arguments = session.send("Browser.getBrowserCommandLine")["arguments"]
+            finally:
+                session.detach()
+            assert "--no-sandbox" not in arguments
+
+
+def test_linux_root_receives_non_root_guidance_without_an_unsandboxed_retry(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+    module = browser_module()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"), raising=False)
+    monkeypatch.setattr(module, "os", SimpleNamespace(geteuid=lambda: 0), raising=False)
+    with pytest.raises(CheckinError) as caught:
+        with module.BrowserFactory(tmp_path).open(SITE):
+            pass
+    assert caught.value.state == "failed"
+    assert str(caught.value) == "Sandboxed Chromium requires a non-root user"
+    assert not runtime.launches

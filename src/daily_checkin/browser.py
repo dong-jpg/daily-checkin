@@ -2,8 +2,10 @@
 
 import json
 import math
+import os
 import re
 import secrets
+import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
@@ -26,6 +28,8 @@ _HTTP_DATE = re.compile(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0
 _PROFILE_GUARD = threading.Lock()
 _ACTIVE_PROFILES: set[Path] = set()
 _PROVIDER_ORIGINS = {"https://github.com", "https://connect.linux.do", "https://linux.do"}
+_CF_CHALLENGE_ORIGIN = "https://challenges.cloudflare.com"
+_CF_CHALLENGE_PREFIX = "/cdn-cgi/challenge-platform/"
 _LOGIN_POST_PATHS = {
     "/api/user/login", "/api/user/login/2fa", "/api/user/2fa/verify", "/api/v1/auth/login",
     "/api/v1/auth/2fa/verify", "/api/v1/auth/login/2fa", "/api/v1/auth/refresh",
@@ -360,7 +364,7 @@ def _response(value: object) -> HttpResponse:
 
 class BrowserTransport:
     def __init__(self, site: SiteConfig, page, *, request_timeout_ms: int = 15000,
-                 allow_test_localhost: bool = False):
+                 allow_test_localhost: bool = False, _context_guarded: bool = False):
         self.site = site
         self.page = page
         self.origin = _validate_origin(site.origin, allow_test_localhost)
@@ -374,6 +378,7 @@ class BrowserTransport:
         self._request_timeout_ms = request_timeout_ms
         self._grant = None
         self._login_mode = False
+        self._human_interactive = False
         self._popup_seen = False
         self._fresh_used = False
         self._logout_grant = False
@@ -382,7 +387,8 @@ class BrowserTransport:
         scope = {"origin": self.origin, "user_path": site.user_path, "family": site.family,
                  "timezone": site.timezone, "max_body": _MAX_BODY}
         self.page.add_init_script(_AUTH_OBSERVER.replace("SCOPE_JSON", json.dumps(scope, ensure_ascii=True)))
-        self.page.route("**/*", self._guard_request)
+        if not _context_guarded:
+            self.page.route("**/*", self._guard_request)
         self.page.on("popup", self._reject_popup)
 
     def _assert_origin(self):
@@ -474,7 +480,7 @@ class BrowserTransport:
                         and parsed.path not in _CHECKIN_PATHS | {self.site.checkin_path}
                     )
                 )
-                if not is_login:
+                if not is_login and not self._human_verification_request(request, origin, parsed.path):
                     route.abort()
                     return
             route.continue_()
@@ -482,33 +488,69 @@ class BrowserTransport:
             with suppress(Exception):
                 route.abort()
 
+    def _human_verification_request(self, request, origin: str, path: str) -> bool:
+        if (not self._human_interactive or not self._login_mode or request.method != "POST"
+                or origin not in {self.origin, _CF_CHALLENGE_ORIGIN}
+                or not path.startswith(_CF_CHALLENGE_PREFIX)):
+            return False
+        try:
+            validate_request_path(path)
+            frame = request.frame
+            if frame.page is not self.page or _origin(frame.url) not in {self.origin, _CF_CHALLENGE_ORIGIN}:
+                return False
+            for _ in range(32):
+                if frame is self.page.main_frame:
+                    return True
+                frame = frame.parent_frame
+                if frame is None or frame.page is not self.page:
+                    return False
+        except Exception:
+            return False
+        return False
+
     def _reject_popup(self, popup):
         # Never adopt another tab's callback or read another origin's credentials.
         self._popup_seen = True
         with suppress(Exception):
             popup.close()
 
-    def _select_provider(self, method: str, *, required: bool = False) -> bool:
-        self._assert_origin()
-        if urlsplit(self.page.url).path != self.site.login_path or method not in {"github", "linuxdo"}:
+    def _select_provider(self, method: str, *, required: bool = False, deadline: float | None = None) -> bool:
+        if method not in {"github", "linuxdo"}:
             raise CheckinError("needs_login", "A normal site login is required")
+        deadline = deadline if deadline is not None else time.monotonic() + 5
         label = r"GitHub" if method == "github" else r"Linux(?:\s*DO|\.do)"
         name = re.compile(
             rf"^(?:{label}|(?:Continue|Sign in|Log in|Login) with {label}|"
             rf"\u4f7f\u7528\s*{label}\s*\u767b\u5f55|{label}\s*\u767b\u5f55)$", re.I
         )
         try:
-            controls = self.page.get_by_role("button", name=name).or_(self.page.get_by_role("link", name=name))
-            visible = [controls.nth(index) for index in range(controls.count())
-                       if controls.nth(index).is_visible()]
-            if not visible and not required:
+            while time.monotonic() < deadline:
+                if self.page.is_closed() or self._popup_seen:
+                    raise CheckinError("needs_login", "Login must finish in the original site page")
+                if _origin(self.page.url) != self.origin or urlsplit(self.page.url).path != self.site.login_path:
+                    if not required:
+                        return False
+                    raise CheckinError("needs_login", "A normal site login is required")
+                controls = self.page.get_by_role("button", name=name).or_(self.page.get_by_role("link", name=name))
+                visible = [controls.nth(index) for index in range(controls.count())
+                           if controls.nth(index).is_visible()]
+                if len(visible) > 1:
+                    raise CheckinError("needs_login", "A unique site login control was not found")
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    break
+                if visible:
+                    self._assert_origin()
+                    if urlsplit(self.page.url).path != self.site.login_path:
+                        raise CheckinError("needs_login", "A normal site login is required")
+                    visible[0].click(timeout=min(5000, remaining_ms))
+                    if self._popup_seen:
+                        raise CheckinError("needs_login", "Login must finish in the original site page")
+                    return True
+                self.page.wait_for_timeout(min(250, remaining_ms))
+            if not required:
                 return False
-            if len(visible) != 1:
-                raise CheckinError("needs_login", "A unique site login control was not found")
-            visible[0].click(timeout=5000)
-            if self._popup_seen:
-                raise CheckinError("needs_login", "Login must finish in the original site page")
-            return True
+            raise CheckinError("needs_login", "A unique site login control was not found")
         except CheckinError:
             raise
         except Exception:
@@ -527,8 +569,11 @@ class BrowserTransport:
             raise CheckinError("identity_mismatch", "The signed-in account does not match the bound identity")
         return identity
 
-    def _wait_identity(self, timeout: int) -> Identity:
-        deadline = time.monotonic() + timeout
+    def _wait_identity(self, timeout: int, *, deadline: float | None = None) -> Identity:
+        deadline = deadline if deadline is not None else time.monotonic() + timeout
+        retry_states = {"needs_login", "failed"}
+        if self._human_interactive:
+            retry_states.add("needs_verification")
         while time.monotonic() < deadline:
             if self._popup_seen or self.page.is_closed():
                 raise CheckinError("needs_login", "Login must finish in the original site page")
@@ -538,7 +583,7 @@ class BrowserTransport:
                 try:
                     return self._identity()
                 except CheckinError as error:
-                    if error.state not in {"needs_login", "failed"}:
+                    if error.state not in retry_states:
                         raise
                 finally:
                     self._request_timeout_ms = previous_timeout
@@ -665,7 +710,7 @@ class BrowserTransport:
                                                   "nonce": fresh_nonce, "path": expected_path}) is not True:
                 raise CheckinError("needs_login", "A verified interactive site login is required")
             enabled = True
-            self._select_provider(login_method, required=True)
+            self._select_provider(login_method, required=True, deadline=deadline)
             while time.monotonic() < deadline:
                 if self._popup_seen or self.page.is_closed():
                     raise CheckinError("needs_login", "Login must finish in the original site page")
@@ -683,9 +728,21 @@ class BrowserTransport:
                         raise CheckinError("identity_mismatch", "The signed-in account does not match the bound identity")
                     raise CheckinError("needs_login", "A verified interactive site login is required")
                 if captured and _origin(self.page.url) == self.origin:
-                    self._identity()
-                    return captured.pop()
-                self.page.wait_for_timeout(250)
+                    remaining_ms = int((deadline - time.monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        break
+                    previous_timeout = self._request_timeout_ms
+                    self._request_timeout_ms = min(previous_timeout, remaining_ms)
+                    try:
+                        self._identity()
+                    except CheckinError as error:
+                        if error.state not in {"needs_login", "failed"}:
+                            raise
+                    else:
+                        return captured.pop()
+                    finally:
+                        self._request_timeout_ms = previous_timeout
+                self.page.wait_for_timeout(min(250, max(1, int((deadline - time.monotonic()) * 1000))))
             raise CheckinError("needs_login", "A verified interactive site login is required")
         except CheckinError:
             raise
@@ -770,6 +827,8 @@ class BrowserFactory:
     @contextmanager
     def _session(self, site: SiteConfig, *, headless: bool, login_mode: bool):
         _validate_origin(site.origin, self._allow_test_localhost)
+        if sys.platform.startswith("linux") and os.geteuid() == 0:
+            raise CheckinError("failed", "Sandboxed Chromium requires a non-root user")
         profile = self.data_dir / "browser-profile"
         if profile.is_symlink() or profile.resolve() != profile:
             raise CheckinError("failed", "Dedicated browser profile is not a regular directory")
@@ -778,20 +837,37 @@ class BrowserFactory:
                 raise CheckinError("failed", "Dedicated browser profile is already in use")
             _ACTIVE_PROFILES.add(profile)
         runtime = context = instance = None
+
+        def guard_context(route):
+            try:
+                if instance is None or route.request.frame.page is not instance.page:
+                    route.abort()
+                    return
+                instance._guard_request(route)
+            except Exception:
+                with suppress(Exception):
+                    route.abort()
+
         try:
             try:
                 profile.mkdir(parents=True, exist_ok=True, mode=0o700)
                 runtime = sync_playwright().start()
                 context = runtime.chromium.launch_persistent_context(
-                    str(profile), headless=headless, service_workers="block", accept_downloads=False,
+                    str(profile), headless=headless, chromium_sandbox=True,
+                    service_workers="block", accept_downloads=False,
                     args=["--disable-background-networking", "--no-first-run", "--disable-session-crashed-bubble"],
                 )
+                # Popup initial requests precede the page's popup event and are
+                # invisible to page.route(). Guard the context before new pages.
+                context.route("**/*", guard_context)
                 page = context.new_page()
                 for old_page in context.pages:
                     if old_page is not page:
                         old_page.close()
-                instance = BrowserTransport(site, page, allow_test_localhost=self._allow_test_localhost)
+                instance = BrowserTransport(site, page, allow_test_localhost=self._allow_test_localhost,
+                                            _context_guarded=True)
                 instance._login_mode = login_mode
+                instance._human_interactive = login_mode and not headless
                 path = site.login_path if login_mode else site.page_path
                 page.goto(site.origin + path, wait_until="domcontentloaded", timeout=30000)
                 if not login_mode:
@@ -833,6 +909,7 @@ class BrowserFactory:
         if site.login_method not in {"manual", "linuxdo", "github"}:
             raise ValueError("Unsupported login method")
         with self._session(site, headless=False, login_mode=True) as instance:
+            deadline = time.monotonic() + timeout
             if site.login_method != "manual":
-                instance._select_provider(site.login_method)
-            return instance._wait_identity(timeout)
+                instance._select_provider(site.login_method, deadline=min(deadline, time.monotonic() + 5))
+            return instance._wait_identity(timeout, deadline=deadline)
