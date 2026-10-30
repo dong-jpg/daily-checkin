@@ -468,3 +468,13 @@ def test_documentation_discloses_safe_defaults_and_no_invented_acceptance():
     for line in env.splitlines():
         if line.startswith(("DAILY_CHECKIN_SOLVERQ_KEY=", "DAILY_CHECKIN_PIGEON_KEY=")):
             assert line.endswith("=")
+def test_double_click_launcher_uses_only_scoped_start_script():
+    from pathlib import Path
+
+    launcher = Path(__file__).resolve().parents[1] / "start.cmd"
+    content = launcher.read_text(encoding="ascii")
+    assert "powershell.exe -NoProfile -ExecutionPolicy Bypass" in content
+    assert '"%~dp0scripts\\start.ps1"' in content
+    assert "Set-ExecutionPolicy" not in content
+    assert "Register-ScheduledTask" not in content
+

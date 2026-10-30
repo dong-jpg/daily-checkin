@@ -197,3 +197,9 @@ node --check src/daily_checkin/static/app.js
 UI 的 JavaScript 行为测试使用离线 DOM/fetch 边界，需要 Node.js；没有 Node.js 会跳过该部分，不等于已验收浏览器交互。
 自动测试结果与真实账户成功是不同证据。源码中的固定响应、测试回执与 localhost fixture 不代表任何真实站点完成签到。
 开发测试不得运行任务安装/卸载脚本，不得用真实账户执行，也不得消耗真实验证服务额度。
+# 本机快捷启动
+
+依赖安装完成后，可以双击项目根目录的 `start.cmd`，它会检查已有本地服务，必要时隐藏启动后台，再打开工作台。它不会安装计划任务或触发签到。
+
+启动器只为本次 PowerShell 进程使用执行策略参数，不会修改系统的执行策略。`requirements-dev.lock` 记录本次测试使用的依赖版本；需要复现开发环境时，可在虚拟环境内执行 `uv pip install -r requirements-dev.lock -e .`。
+
