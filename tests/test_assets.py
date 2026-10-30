@@ -406,6 +406,118 @@ def test_busy_poll_refreshes_saved_site_results_without_requesting_more_site_wor
     """)
 
 
+@pytest.mark.parametrize("message", [
+    "Daily attempt limit or persisted cooldown is active.",
+    "This attempt is blocked <img src=x onerror=alert(1)>.",
+])
+def test_completed_job_skip_is_visible_and_keeps_read_only_recovery(message):
+    run_ui(f"""
+      sites[0].last_result = {{state: 'failed', day: today, message: 'SAVED-FAILURE'}};
+      const saved = JSON.stringify(sites[0].last_result);
+      const explanation = {json.dumps(message)};
+      job = {{running: false, kind: 'run', site_id: null, error: null,
+        results: [{{site_id: 'safe', state: 'skipped', day: today, message: explanation}}]}};
+      await element('refresh').emit('click');
+      const transient = descendants(row('safe')).find(node => node.dataset.resultSource === 'job');
+      assert.ok(transient, 'Per-run outcomes need a separate temporary presentation');
+      assert.ok(transient.textContent.includes(explanation));
+      assert.ok(row('safe').textContent.includes('SAVED-FAILURE'));
+      assert.equal(JSON.stringify(sites[0].last_result), saved);
+      assert.equal(action('safe', 'execute').disabled, true);
+      assert.equal(element('execute-all').disabled, true);
+      assert.equal(action('safe', 'status').disabled, false);
+      await action('safe', 'status').emit('click');
+      assert.deepEqual(mutations().at(-1).body, {{site_ids: ['safe'], execute: false}});
+    """)
+
+
+@pytest.mark.parametrize("confirmed_state", ["success", "already"])
+@pytest.mark.parametrize("refresh_mode", ["manual", "poll"])
+def test_job_cleanup_warning_is_separate_from_confirmed_receipt(confirmed_state, refresh_mode):
+    run_ui(f"""
+      sites[0].last_result = {{state: {json.dumps(confirmed_state)}, day: today,
+        message: 'SAVED-CONFIRMATION', reward: 5, reward_unit: 'quota'}};
+      const saved = JSON.stringify(sites[0].last_result);
+      job = {{running: true, kind: 'run', site_id: null, results: [], error: null}};
+      await element('refresh').emit('click');
+      const warning = 'Check-in remains confirmed. The dedicated browser did not close safely; close it before running again.';
+      job.results = [{{site_id: 'safe', state: {json.dumps(confirmed_state)}, day: today,
+        reward: 5, reward_unit: 'quota', message: warning}}];
+      job.running = false;
+      if ({json.dumps(refresh_mode)} === 'poll') {{
+        const [id, timer] = [...timers.entries()][0]; timers.delete(id);
+        await timer.fn(); await settle();
+      }} else {{
+        await element('refresh').emit('click');
+      }}
+      const transient = descendants(row('safe')).find(node => node.dataset.resultSource === 'job');
+      assert.ok(transient?.textContent.includes(warning));
+      assert.ok(row('safe').textContent.includes('SAVED-CONFIRMATION'));
+      assert.ok(row('safe').textContent.includes('5 quota'));
+      assert.equal(JSON.stringify(sites[0].last_result), saved);
+      assert.equal(element('done-count').textContent, '1');
+      assert.equal(action('safe', 'execute').disabled, true);
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+@pytest.mark.parametrize("kind", ["run", "login"])
+def test_new_job_replaces_temporary_block_instead_of_locking_site_forever(kind):
+    run_ui(f"""
+      sites[0].last_result = {{state: 'failed', day: today, message: 'SAVED-FAILURE'}};
+      job = {{running: false, kind: 'run', site_id: null, error: null,
+        results: [{{site_id: 'safe', state: 'skipped', day: today, message: 'OLD-JOB-SKIP'}}]}};
+      await element('refresh').emit('click');
+      assert.equal(action('safe', 'execute').disabled, true);
+      job = {{running: true, kind: {json.dumps(kind)}, site_id: null, results: [], error: null}};
+      await element('refresh').emit('click');
+      assert.ok(!row('safe').textContent.includes('OLD-JOB-SKIP'));
+      assert.equal(action('safe', 'execute').disabled, true, 'The new job is still busy');
+      job.running = false;
+      if (job.kind === 'run') job.results = [{{site_id: 'safe', state: 'ready', day: today, message: 'NEW-READ'}}];
+      await element('refresh').emit('click');
+      assert.ok(!row('safe').textContent.includes('OLD-JOB-SKIP'));
+      assert.equal(action('safe', 'execute').disabled, false, 'Old skip must not become a permanent lock');
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_temporary_job_result_expires_on_new_site_day():
+    run_ui("""
+      sites[0].last_result = {state: 'failed', day: today, message: 'SAVED-FAILURE'};
+      job = {running: false, kind: 'run', site_id: null, error: null,
+        results: [{site_id: 'safe', state: 'skipped', day: today, message: 'YESTERDAY-SKIP'}]};
+      await element('refresh').emit('click');
+      assert.equal(action('safe', 'execute').disabled, true);
+      const tomorrow = Date.now() + 86400000;
+      context.Date = class extends Date {
+        constructor(...args) { super(...(args.length ? args : [tomorrow])); }
+        static now() { return tomorrow; }
+      };
+      await element('refresh').emit('click');
+      assert.ok(!row('safe').textContent.includes('YESTERDAY-SKIP'));
+      assert.ok(row('safe').textContent.includes('SAVED-FAILURE'));
+      assert.equal(action('safe', 'execute').disabled, false);
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_temporary_ready_result_cannot_replace_canonical_pending_barrier():
+    run_ui("""
+      const saved = JSON.stringify(sites[1].last_result);
+      job = {running: false, kind: 'run', site_id: null, error: null,
+        results: [{site_id: 'waiting', state: 'ready', day: today, message: 'CURRENT-READ-ONLY'}]};
+      await element('refresh').emit('click');
+      const transient = descendants(row('waiting')).find(node => node.dataset.resultSource === 'job');
+      assert.ok(transient?.textContent.includes('CURRENT-READ-ONLY'));
+      assert.equal(JSON.stringify(sites[1].last_result), saved);
+      assert.ok(row('waiting').textContent.includes('待核对'));
+      assert.equal(action('waiting', 'execute').disabled, true);
+      assert.equal(action('waiting', 'status').disabled, false);
+      assert.deepEqual(mutations(), []);
+    """)
+
+
 def test_launcher_detects_the_app_and_never_kills_or_duplicates_it():
     source = asset("scripts/start.ps1")
     assert "$PSScriptRoot" in source and "pythonw.exe" in source
@@ -414,9 +526,9 @@ def test_launcher_detects_the_app_and_never_kills_or_duplicates_it():
     assert "TcpClient" in source and "Mutex" in source
     assert "--data-dir" in source
     assert "Stop-Process" not in source and "taskkill" not in source.lower()
-    for line in source.splitlines():
-        if "Start-Process" in line and not line.lstrip().startswith("#"):
-            assert "-WindowStyle Hidden" in line
+    background_starts = [line for line in source.splitlines() if "Start-Process -FilePath $PythonW " in line]
+    assert len(background_starts) == 1
+    assert "-WindowStyle Hidden" in background_starts[0]
 
 
 def test_scheduled_task_is_explicit_daily_logon_limited_and_same_data_dir():
@@ -484,4 +596,3 @@ def test_source_distribution_includes_local_entrypoints_and_docs():
     assert "recursive-include scripts *.ps1" in manifest
     assert "recursive-include docs *.md" in manifest
     assert "include tests/ui_fixture_server.py" in manifest
-

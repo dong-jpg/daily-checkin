@@ -253,6 +253,66 @@ def test_finite_preflight_failures_and_cooldown(setup):
     assert store.receipt("test", "7", DAY)["attempts"] == 3
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_read_only_recovers_after_preflight_cap_but_honors_http_cooldown(setup, confirmed):
+    store, _, _ = setup
+    clock = Clock()
+    calls = []
+
+    class HttpScenario(Scenario):
+        healthy = False
+
+        def request(self, method, path, *, json_body=None, headers=None):
+            calls.append((method, path))
+            assert method == "GET", "Status recovery must never submit"
+            if not self.healthy:
+                if len(calls) < 3:
+                    raise TimeoutError("PRIVATE-REQUEST")
+                return HttpResponse(429, {}, headers={"Retry-After": "900"})
+            if path == "/api/user/self":
+                return HttpResponse(200, {"success": True, "data": {"id": 7}})
+            return HttpResponse(200, {"success": True, "data": {
+                "enabled": True, "stats": {"checked_in_today": confirmed,
+                    "records": [{"checkin_date": DAY}] if confirmed else []},
+            }})
+
+    scenario = HttpScenario()
+    runner = Runner(store, Factory(scenario), clock=clock)
+    for index, expected in enumerate(["failed", "failed", "rate_limited"]):
+        if index:
+            clock.advance(1200)
+        assert runner.run(execute=True)[0].state == expected
+    assert store.receipt("test", "7", DAY)["attempts"] == 3
+    scenario.healthy = True
+    assert not store.can_read("test", "7", clock().timestamp())
+    assert runner.run(execute=False)[0].state == "rate_limited"
+    assert len(calls) == 3 and scenario.opens == 3
+
+    clock.advance(900)
+    assert store.can_read("test", "7", clock().timestamp())
+    assert not store.can_attempt("test", "7", DAY, clock().timestamp())
+    result = runner.run(execute=False)[0]
+    assert result.state == ("already" if confirmed else "ready")
+    assert result.reward is None
+    assert len(calls) == 5 and scenario.opens == 4
+    assert store.receipt("test", "7", DAY)["attempts"] == 3
+    assert runner.run(execute=True)[0].state == ("already" if confirmed else "skipped")
+    assert len(calls) == 5 and scenario.submissions == []
+
+
+def test_read_only_is_allowed_during_default_mutation_cooldown(setup):
+    store, scenario, runner = setup
+    scenario.identity_error = TimeoutError("PRIVATE-REQUEST")
+    assert runner.run(execute=True)[0].state == "failed"
+    assert store.can_read("test", "7", NOW.timestamp())
+    assert not store.can_attempt("test", "7", DAY, NOW.timestamp())
+    scenario.identity_error = None
+    assert runner.run(execute=False)[0].state == "ready"
+    assert store.receipt("test", "7", DAY)["attempts"] == 1
+    assert runner.run(execute=True)[0].state == "skipped"
+    assert scenario.opens == 2 and scenario.submissions == []
+
+
 def test_failed_site_does_not_abort_other_sites(setup):
     store, _, runner = setup
     store.upsert_sites([SiteConfig("second", "Second", "https://two.example")])

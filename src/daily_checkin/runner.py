@@ -122,7 +122,7 @@ class Runner:
                              previous["reward"], previous["reward_unit"])
         if not self.store.can_read(site.id, site.expected_uid, now):
             return RunResult(site.id, "rate_limited", MESSAGES["rate_limited"], day)
-        if not pending and not self.store.can_attempt(site.id, site.expected_uid, day, now):
+        if execute and not pending and not self.store.can_attempt(site.id, site.expected_uid, day, now):
             return RunResult(site.id, "skipped", "Daily attempt limit or persisted cooldown is active.", day)
         completed = None
         try:

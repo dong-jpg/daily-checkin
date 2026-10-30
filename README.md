@@ -134,7 +134,9 @@ Turnstile token 不是签到回执，不等于绕过整页 Cloudflare；首版�
 .\scripts\start.ps1 -DataDir $DataDir
 ```
 
-脚本从自身位置定位项目，用 `.venv\Scripts\pythonw.exe` 隐藏启动，并返回 URL 和新进程 PID，不自动打开用户浏览器。
+脚本从自身位置定位项目，用 `.venv\Scripts\pythonw.exe` 隐藏启动，并返回 URL 和新进程 PID。
+成功启动或复用已验证的服务后，会打开 `http://127.0.0.1:<端口>/` 工作台；后台 Python 进程仍保持隐藏。
+非交互使用或只想取得 URL 时加 `-NoBrowser`，例如 `.\scripts\start.ps1 -DataDir $DataDir -NoBrowser`，即可禁止打开浏览器。
 它用 `/health` 加 `/api/session` 的结构验证本服务；仅端口可连通或 HTTP 200 不算通过。
 若已有本服务就复用提示，若端口被别的服务占用则退出；不会启动第二个同端口实例或杀已有进程。
 复用已有服务不会改变它的 data-dir。必要时可指定 `-Port 8770`，但通常无需运行多个界面服务。
@@ -199,7 +201,6 @@ UI 的 JavaScript 行为测试使用离线 DOM/fetch 边界，需要 Node.js；�
 开发测试不得运行任务安装/卸载脚本，不得用真实账户执行，也不得消耗真实验证服务额度。
 # 本机快捷启动
 
-依赖安装完成后，可以双击项目根目录的 `start.cmd`，它会检查已有本地服务，必要时隐藏启动后台，再打开工作台。它不会安装计划任务或触发签到。
+依赖安装完成后，可以双击项目根目录的 `start.cmd`，它会检查已有本地服务，必要时隐藏启动后台，再打开工作台。它不会安装计划任务或触发签到。需要不打开浏览器时，运行 `start.cmd -NoBrowser`。
 
 启动器只为本次 PowerShell 进程使用执行策略参数，不会修改系统的执行策略。`requirements-dev.lock` 记录本次测试使用的依赖版本；需要复现开发环境时，可在虚拟环境内执行 `uv pip install -r requirements-dev.lock -e .`。
-

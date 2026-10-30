@@ -109,9 +109,18 @@
       && result.day && result.day === siteDay(site));
   }
 
+  function currentRunResult(site) {
+    if (state.job.kind !== "run" || !Array.isArray(state.job.results)) return null;
+    const day = siteDay(site);
+    // Read the current snapshot, not a sticky cache: new jobs and site days expire it.
+    return day ? state.job.results.find((result) => result?.site_id === site.id && result.day === day) || null : null;
+  }
+
   function canExecute(site) {
+    const recent = currentRunResult(site);
     return site.enabled && site.bound && !isUnresolved(site) && !isConfirmed(site)
-      && !NEEDS_HUMAN.has(site.last_result?.state) && site.last_result?.state !== "rate_limited";
+      && !NEEDS_HUMAN.has(site.last_result?.state) && site.last_result?.state !== "rate_limited"
+      && (!recent || ["due", "ready", "failed"].includes(recent.state));
   }
 
   function statusFor(site) {
@@ -193,22 +202,42 @@
     identity.append(heading);
 
     const result = node("div", "site-result");
+    const receipt = node("div");
+    receipt.dataset.resultSource = "receipt";
+    if (site.last_result) receipt.append(node("p", "result-day", "本地回执"));
     const line = node("div", "status-line");
     const [label, tone] = statusFor(site);
     const status = node("span", "state-tag", label);
     status.dataset.tone = tone;
     line.append(status);
     if (!site.enabled) line.append(node("span", "disabled-tag", "已停用"));
-    result.append(line);
+    receipt.append(line);
     const message = isUnresolved(site)
       ? "先查询回执核对，不会再次提交。"
       : (!site.bound ? "请在专用浏览器登录，核验并绑定本站账户。" : "");
-    if (message) result.append(node("p", "result-message", message));
-    if (site.last_result?.message) result.append(node("p", "result-message", site.last_result.message));
-    if (site.last_result?.day) result.append(node("p", "result-day", `记录日期：${site.last_result.day}`));
+    if (message) receipt.append(node("p", "result-message", message));
+    if (site.last_result?.message) receipt.append(node("p", "result-message", site.last_result.message));
+    if (site.last_result?.day) receipt.append(node("p", "result-day", `记录日期：${site.last_result.day}`));
     const reward = site.last_result?.reward;
     if (typeof reward === "number" && Number.isFinite(reward)) {
-      result.append(node("p", "result-reward", `记录奖励：${reward} ${site.last_result.reward_unit || "quota"}（原始单位）`));
+      receipt.append(node("p", "result-reward", `记录奖励：${reward} ${site.last_result.reward_unit || "quota"}（原始单位）`));
+    }
+    result.append(receipt);
+    const recent = currentRunResult(site);
+    if (recent) {
+      const transient = node("div");
+      transient.dataset.resultSource = "job";
+      transient.setAttribute("aria-label", "最近任务结果");
+      transient.append(node("p", "result-day", "最近任务结果 · 临时，不替代本地回执"));
+      const [runLabel, runTone] = Object.hasOwn(STATUS, recent.state) ? STATUS[recent.state] : STATUS.unknown;
+      const runStatus = node("span", "state-tag", runLabel);
+      runStatus.dataset.tone = runTone;
+      transient.append(runStatus);
+      if (recent.message) transient.append(node("p", "result-message", recent.message));
+      if (recent.state === "skipped") {
+        transient.append(node("p", "result-message", "本次已跳过，暂不提供再次签到。可先查状态核对；限制是否解除由后台判断。"));
+      }
+      result.append(transient);
     }
 
     const controls = node("div", "site-controls");

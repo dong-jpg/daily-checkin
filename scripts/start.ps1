@@ -2,7 +2,8 @@
 param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 8769,
-    [string]$DataDir = ""
+    [string]$DataDir = "",
+    [switch]$NoBrowser
 )
 
 Set-StrictMode -Version Latest
@@ -18,6 +19,12 @@ if ([string]::IsNullOrWhiteSpace($DataDir)) {
 $DataDir = [System.IO.Path]::GetFullPath($DataDir)
 if ($DataDir -match '["\r\n]') { throw "DataDir contains invalid characters." }
 $BaseUrl = "http://127.0.0.1:$Port"
+
+function Open-Dashboard {
+    if (-not $NoBrowser) {
+        Start-Process -FilePath "$BaseUrl/" -WindowStyle Normal
+    }
+}
 
 function Test-DailyCheckin {
     try {
@@ -57,6 +64,7 @@ try {
     if (Test-DailyCheckin) {
         Write-Output "DailyCheckin is already available: $BaseUrl"
         Write-Output "No new process was created. The existing service's data directory was not changed."
+        Open-Dashboard
         return
     }
     if (Test-PortOpen) {
@@ -73,7 +81,8 @@ try {
     while ([DateTime]::UtcNow -lt $Deadline) {
         if (Test-DailyCheckin) {
             Write-Output "DailyCheckin is ready: $BaseUrl"
-            Write-Output "PID: $($Child.Id). Open the URL manually. No login, check-in, or scheduled task was started."
+            Write-Output "PID: $($Child.Id). No login, check-in, or scheduled task was started."
+            Open-Dashboard
             return
         }
         $Child.Refresh()
