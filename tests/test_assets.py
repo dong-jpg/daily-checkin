@@ -478,3 +478,10 @@ def test_double_click_launcher_uses_only_scoped_start_script():
     assert "Set-ExecutionPolicy" not in content
     assert "Register-ScheduledTask" not in content
 
+def test_source_distribution_includes_local_entrypoints_and_docs():
+    manifest = (ROOT / "MANIFEST.in").read_text(encoding="ascii")
+    assert "include start.cmd requirements-dev.lock" in manifest
+    assert "recursive-include scripts *.ps1" in manifest
+    assert "recursive-include docs *.md" in manifest
+    assert "include tests/ui_fixture_server.py" in manifest
+
