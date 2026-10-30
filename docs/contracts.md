@@ -112,17 +112,28 @@ Store(data_dir: Path) creates private SQLite. Methods:
 - begin_attempt(site_id, uid, day, now: float, *, expected_version: int | None = None) -> bool (atomic; refuses terminal,
   pending/uncertain, or attempt limit/cooldown; persists pending)
 - can_attempt(site_id, uid, day, now: float) -> bool (read-only daily cap and cross-day cooldown check)
+- can_read(site_id, uid, now: float) -> bool (account/site-scoped durable HTTP read cooldown;
+  independent of the default mutation cooldown and pending reconciliation barrier)
 - record_preflight_failure(site_id, uid, day, observation, now: float) -> None
   (counts transient read/solver failures without manufacturing an uncertain mutation)
 - record_result(site_id, uid, day, observation: Observation, now: float) -> None
-  (preserves attempt count; tracks last attempt and retry_after)
+  (preserves attempt count and confirmed receipts/rewards; tracks retry_after from
+  response receipt time, not mutation admission time)
 - latest_results() -> dict[str, dict]; last results for UI, no credentials
+
+Both result-recording methods atomically persist explicit Retry-After in a
+separate cross-day read cooldown. Invalid/missing rate-limit waits fall back to
+600 seconds. Existing databases gain this table automatically; a pending
+mutation's default 600-second delay alone does not block its first recovery read.
 
 `ProcessLock(data_dir / "execution.lock")` is a context manager that raises
 `BusyError` on contention, releases on exception/process exit, no stale PID hacks.
 
 Runner(store, transport_factory, solver=None, *, clock=None):
-- run(site_ids: list[str] | None = None, *, execute: bool = False) -> list[RunResult]
+- run(site_ids: list[str] | None = None, *, execute: bool = False,
+  on_result: Callable[[RunResult], None] | None = None) -> list[RunResult]
+  (optional synchronous callback, once per completed site after any receipt write
+  and context cleanup attempt; runs on the runner worker thread before the next site)
 - run_site(site_id: str, *, execute: bool = False) -> RunResult (internal lock is
   held by run; use only from run except controlled tests)
 - login(site_id: str, *, timeout: int = 300) -> Identity
@@ -139,10 +150,15 @@ or URLs may be submitted to execution endpoints. One background job at a time.
   reward,reward_unit,updated_at}}]}
 - GET /api/job -> {running: bool, kind: null|"run"|"login", site_id: null|string,
   results: list[RunResult], error: null|string}
+  (results includes completed sites while the batch is still running)
 - POST /api/run body {site_ids: null|list[str], execute: bool}; 202 or 409 busy.
 - POST /api/sites/{id}/login body {}; 202 or 409 busy.
 - PATCH /api/sites/{id} body only {enabled?,login_method?,solver?}; returns site.
 - GET /health -> {status:"ok"}; performs no authenticated work.
+
+GET /api/sites and GET /api/job read only local state. The dashboard refreshes
+these endpoints while a job is busy, retaining its finite polling/idle/visibility
+limits; polling never starts further website requests.
 
 Mutations require X-Checkin-Token from /api/session and a same-origin Origin when
 present; reject cross-site Fetch Metadata and unexpected Host. Static assets at

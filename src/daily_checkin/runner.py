@@ -1,4 +1,5 @@
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -33,27 +34,44 @@ class Runner:
         from .adapters import SiteAdapter
         return SiteAdapter(site, transport)
 
-    def run(self, site_ids=None, *, execute=False) -> list[RunResult]:
+    def run(self, site_ids=None, *, execute=False,
+            on_result: Callable[[RunResult], None] | None = None) -> list[RunResult]:
         with ProcessLock(self.store.data_dir / "execution.lock"):
             identifiers = list(dict.fromkeys(site_ids)) if site_ids is not None else [
                 site.id for site in self.store.list_sites()
             ]
             for identifier in identifiers:
                 self.store.get_site(identifier)
-            return [self.run_site(identifier, execute=execute) for identifier in identifiers]
+            results = []
+            for identifier in identifiers:
+                result = self.run_site(identifier, execute=execute)
+                results.append(result)
+                if on_result is not None:
+                    on_result(result)
+            return results
 
     @staticmethod
-    def _validate_observation(observation, day):
+    def _normalize_retry(observation):
+        if type(observation.retry_after) is int and observation.retry_after > 0:
+            return observation
+        return replace(observation, retry_after=600 if observation.state == "rate_limited" else None)
+
+    @classmethod
+    def _validate_observation(cls, observation, day):
         if not isinstance(observation, Observation):
             return Observation("uncertain", MESSAGES["uncertain"], day=day)
+        observation = cls._normalize_retry(observation)
         if observation.day is not None and observation.day != day:
-            return Observation("uncertain", "The receipt date differs from the configured site day.", day=day)
+            return replace(observation, state="uncertain", reward=None, day=day,
+                           message="The receipt date differs from the configured site day.")
         if observation.state in CONFIRMED and observation.day is None:
-            return Observation("uncertain", "The response has no confirmed check-in date.", day=day)
+            return replace(observation, state="uncertain", reward=None, day=day,
+                           message="The response has no confirmed check-in date.")
         reward = observation.reward
         if reward is not None and (isinstance(reward, bool) or not isinstance(reward, (int, float))
                                    or not math.isfinite(reward) or reward < 0):
-            return Observation("uncertain", "The reward field is not valid.", day=day)
+            return replace(observation, state="uncertain", reward=None, day=day,
+                           message="The reward field is not valid.")
         return replace(observation, day=day)
 
     @staticmethod
@@ -64,14 +82,29 @@ class Runner:
     def _save(self, site, day, observation, now, *, pending=False, preflight=False):
         if not site.expected_uid:
             return self._result(site, observation)
+        observation = self._normalize_retry(observation)
         persisted = observation
         if pending and observation.state not in CONFIRMED | {"uncertain"}:
-            persisted = Observation("uncertain", MESSAGES["uncertain"] + " " + observation.message, day=day)
+            persisted = replace(observation, state="uncertain", reward=None,
+                                message=MESSAGES["uncertain"] + " " + observation.message, day=day)
         if preflight and persisted.state in {"failed", "rate_limited"}:
             self.store.record_preflight_failure(site.id, site.expected_uid, day, persisted, now)
         else:
             self.store.record_result(site.id, site.expected_uid, day, persisted, now)
         return self._result(site, observation)
+
+    def _error_result(self, site, day, error, *, pending, execute, admitted=False):
+        received_at = self.clock().timestamp()
+        state = error.state if isinstance(error, CheckinError) and error.state in MESSAGES else "failed"
+        retry_after = error.retry_after if isinstance(error, CheckinError) else None
+        observation = self._normalize_retry(Observation(state, MESSAGES[state], day, retry_after=retry_after))
+        if admitted:
+            # Exceptions cannot prove rejection of a dispatched mutation.
+            observation = replace(observation, state="uncertain", message=MESSAGES["uncertain"])
+        elif not pending and state == "uncertain":
+            observation = replace(observation, state="failed", message=MESSAGES["failed"])
+        return self._save(site, day, observation, received_at, pending=pending or admitted,
+                          preflight=execute and not admitted)
 
     def run_site(self, site_id, *, execute=False) -> RunResult:
         # Internal operation. The public run/login methods own the process lock.
@@ -87,68 +120,79 @@ class Runner:
         if previous and previous["state"] in CONFIRMED:
             return RunResult(site.id, "already", "A verified receipt already exists for this site day.", day,
                              previous["reward"], previous["reward_unit"])
+        if not self.store.can_read(site.id, site.expected_uid, now):
+            return RunResult(site.id, "rate_limited", MESSAGES["rate_limited"], day)
         if not pending and not self.store.can_attempt(site.id, site.expected_uid, day, now):
             return RunResult(site.id, "skipped", "Daily attempt limit or persisted cooldown is active.", day)
-        admitted = False
+        completed = None
         try:
             with self.transport_factory.open(site) as transport:
-                adapter = self._adapter(site, transport)
-                identity = adapter.identity()
-                if not isinstance(identity, Identity) or identity.uid != site.expected_uid:
-                    raise CheckinError("identity_mismatch", MESSAGES["identity_mismatch"])
-                observed = self._validate_observation(adapter.status(day), day)
-                if observed.state in CONFIRMED:
-                    return self._save(site, day, observed, now)
-                if pending:
-                    if observed.state not in {"due", "ready", "uncertain"}:
-                        return self._save(site, day, observed, now, pending=True)
-                    return self._save(site, day, Observation("uncertain", MESSAGES["uncertain"], day), now)
-                if observed.state == "uncertain":
-                    # An unreadable GET is not an ambiguous economic mutation.
-                    observed = Observation("failed", MESSAGES["failed"], day)
-                if observed.state != "due":
-                    return self._save(site, day, observed, now, preflight=execute)
-                if not execute:
-                    return self._save(site, day, Observation("ready", "Not checked in; this was a read-only run.", day), now)
-                token = None
-                challenge = transport.detect_challenge()
-                if challenge is not None:
-                    if self.solver is None or site.solver == "none":
-                        raise CheckinError("needs_verification", MESSAGES["needs_verification"])
-                    token = self.solver.solve(site, challenge)
-                current = self.store.get_site(site.id)
-                before_send = self.clock()
-                if (not current.enabled or current.version != site.version
-                        or current.expected_uid != site.expected_uid or site_day(site, before_send) != day):
-                    return RunResult(site.id, "skipped", "Configuration or site day changed before submission.", day)
-                admitted = self.store.begin_attempt(site.id, site.expected_uid, day, before_send.timestamp(),
-                                                    expected_version=site.version)
-                if not admitted:
-                    return RunResult(site.id, "skipped", "Another receipt, cooldown or configuration change blocked submission.", day)
-                outcome = self._validate_observation(adapter.submit(day, token=token), day)
-                if outcome.state not in CONFIRMED | {"needs_verification", "needs_login", "rate_limited", "unsupported"}:
-                    outcome = Observation("uncertain", MESSAGES["uncertain"], day)
-                if outcome.state == "uncertain":
-                    try:
-                        confirmation = self._validate_observation(adapter.status(day), day)
-                        if confirmation.state in CONFIRMED:
-                            outcome = confirmation
-                    except Exception:
-                        pass
-                return self._save(site, day, outcome, before_send.timestamp())
-        except CheckinError as error:
-            state = error.state if error.state in MESSAGES else "failed"
-            if admitted:
-                # Exceptions do not prove that the server rejected a dispatched request.
-                state = "uncertain"
-            elif not pending and state == "uncertain":
-                state = "failed"
-            observation = Observation(state, MESSAGES[state], day, retry_after=error.retry_after)
-            return self._save(site, day, observation, now, pending=pending or admitted, preflight=execute and not admitted)
-        except Exception:
-            state = "uncertain" if admitted else "failed"
-            return self._save(site, day, Observation(state, MESSAGES[state], day), now,
-                              pending=pending or admitted, preflight=execute and not admitted)
+                completed = self._run_with_transport(site, transport, day, pending=pending, execute=execute)
+        except Exception as error:
+            if completed is not None:
+                # Resource cleanup cannot change evidence already received and saved.
+                prefix = "Check-in remains confirmed. " if completed.state in CONFIRMED else ""
+                return replace(completed, message=prefix +
+                               "The dedicated browser did not close safely; close it before running again.")
+            return self._error_result(site, day, error, pending=pending, execute=execute)
+        return completed
+
+    def _run_with_transport(self, site, transport, day, *, pending, execute):
+        admitted = False
+        try:
+            adapter = self._adapter(site, transport)
+            identity = adapter.identity()
+            if not isinstance(identity, Identity) or identity.uid != site.expected_uid:
+                raise CheckinError("identity_mismatch", MESSAGES["identity_mismatch"])
+            observed = self._validate_observation(adapter.status(day), day)
+            received_at = self.clock().timestamp()
+            if observed.state in CONFIRMED:
+                return self._save(site, day, observed, received_at)
+            if pending:
+                if observed.state in {"due", "ready", "uncertain"}:
+                    observed = replace(observed, state="uncertain", message=MESSAGES["uncertain"], reward=None)
+                return self._save(site, day, observed, received_at, pending=True)
+            if observed.state == "uncertain":
+                # An unreadable GET is not an ambiguous economic mutation.
+                observed = replace(observed, state="failed", message=MESSAGES["failed"], reward=None)
+            if observed.state != "due":
+                return self._save(site, day, observed, received_at, preflight=execute)
+            if observed.retry_after:
+                return self._save(site, day, replace(observed, state="rate_limited",
+                                                    message=MESSAGES["rate_limited"]), received_at)
+            if not execute:
+                return self._save(site, day, replace(observed, state="ready",
+                                                    message="Not checked in; this was a read-only run."), received_at)
+            token = None
+            challenge = transport.detect_challenge()
+            if challenge is not None:
+                if self.solver is None or site.solver == "none":
+                    raise CheckinError("needs_verification", MESSAGES["needs_verification"])
+                token = self.solver.solve(site, challenge)
+            current = self.store.get_site(site.id)
+            before_send = self.clock()
+            if (not current.enabled or current.version != site.version
+                    or current.expected_uid != site.expected_uid or site_day(site, before_send) != day):
+                return RunResult(site.id, "skipped", "Configuration or site day changed before submission.", day)
+            admitted = self.store.begin_attempt(site.id, site.expected_uid, day, before_send.timestamp(),
+                                                expected_version=site.version)
+            if not admitted:
+                return RunResult(site.id, "skipped", "Another receipt, cooldown or configuration change blocked submission.", day)
+            outcome = self._validate_observation(adapter.submit(day, token=token), day)
+            received_at = self.clock().timestamp()
+            if outcome.state not in CONFIRMED | {"needs_verification", "needs_login", "rate_limited", "unsupported"}:
+                outcome = replace(outcome, state="uncertain", message=MESSAGES["uncertain"], reward=None)
+            result = self._save(site, day, outcome, received_at)
+            if outcome.state == "uncertain" and self.store.can_read(site.id, site.expected_uid, received_at):
+                confirmation = self._validate_observation(adapter.status(day), day)
+                received_at = self.clock().timestamp()
+                if confirmation.state not in CONFIRMED:
+                    confirmation = replace(confirmation, state="uncertain", message=MESSAGES["uncertain"], reward=None)
+                result = self._save(site, day, confirmation, received_at, pending=True)
+            return result
+        except Exception as error:
+            # Capture operation errors before context cleanup adds its own delay/error.
+            return self._error_result(site, day, error, pending=pending, execute=execute, admitted=admitted)
 
     def login(self, site_id, *, timeout=300) -> Identity:
         with ProcessLock(self.store.data_dir / "execution.lock"):

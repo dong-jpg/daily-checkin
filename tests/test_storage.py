@@ -153,3 +153,45 @@ def test_atomic_claim_rechecks_config_version_and_enabled(store):
     assert not store.begin_attempt("test", "7", "2026-10-30", 1000, expected_version=version)
     store.update_site("test", enabled=False)
     assert not store.begin_attempt("test", "7", "2026-10-30", 1000)
+
+
+def test_read_cooldown_is_independent_of_mutation_admission(store, tmp_path):
+    assert store.begin_attempt("test", "7", "2026-10-30", 1000)
+    assert store.can_read("test", "7", 1001)
+    store.record_result("test", "7", "2026-10-30", Observation("uncertain", retry_after=3600), 1010)
+    restarted = Store(tmp_path)
+    assert not restarted.can_read("test", "7", 4609)
+    assert restarted.can_read("test", "7", 4610)
+    assert not restarted.can_attempt("test", "7", "2026-10-30", 4610)
+
+
+def test_read_cooldown_is_cross_day_and_scoped_to_site_and_uid(store):
+    store.record_result("test", "7", "2026-10-30", Observation("rate_limited", retry_after=3600), 1000)
+    store.record_result("test", "7", "2026-10-31", Observation("due"), 1100)
+    assert not store.can_read("test", "7", 4599)
+    assert store.can_read("test", "7", 4600)
+    assert store.can_read("other", "7", 1100)
+    assert store.can_read("test", "other", 1100)
+
+
+def test_existing_database_gets_read_cooldowns_without_losing_receipts(store, tmp_path):
+    assert store.begin_attempt("test", "7", "2026-10-30", 1000)
+    with store._connection() as db:
+        db.execute("DROP TABLE IF EXISTS cooldowns")
+    restarted = Store(tmp_path)
+    assert restarted.receipt("test", "7", "2026-10-30")["state"] == "pending"
+    assert restarted.can_read("test", "7", 1001)
+    restarted.record_result("test", "7", "2026-10-30", Observation("rate_limited"), 1100)
+    assert not Store(tmp_path).can_read("test", "7", 1699)
+    assert restarted.can_read("test", "7", 1700)
+
+
+@pytest.mark.parametrize("confirmed", ["success", "already"])
+@pytest.mark.parametrize("later", ["uncertain", "failed", "rate_limited", "already"])
+def test_confirmed_receipts_are_monotonic_and_keep_reward(store, confirmed, later):
+    assert store.begin_attempt("test", "7", "2026-10-30", 1000)
+    store.record_result("test", "7", "2026-10-30", Observation(confirmed, reward=5), 1001)
+    before = store.receipt("test", "7", "2026-10-30")
+    store.record_result("test", "7", "2026-10-30", Observation(later), 1002)
+    assert store.receipt("test", "7", "2026-10-30") == before
+    assert not store.begin_attempt("test", "7", "2026-10-30", 5000)

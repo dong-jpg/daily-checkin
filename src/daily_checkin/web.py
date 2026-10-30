@@ -46,12 +46,17 @@ class Worker:
             self.state = {"running": True, "kind": kind, "site_id": site_id, "results": [], "error": None}
 
         def perform():
+            def publish(result):
+                with self.lock:
+                    self.state["results"].append(asdict(result))
+
             try:
                 if kind == "login":
                     self.runner.login(site_id)
                     results = []
                 else:
-                    results = [asdict(result) for result in self.runner.run(site_ids, execute=execute)]
+                    results = [asdict(result) for result in self.runner.run(site_ids, execute=execute,
+                                                                          on_result=publish)]
                 with self.lock:
                     self.state["results"] = results
             except BusyError:

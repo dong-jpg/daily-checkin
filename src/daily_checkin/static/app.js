@@ -279,11 +279,9 @@
       state.pollCount += 1;
       try {
         state.job = await api("/api/job");
-        if (!state.job.running) {
-          const data = await api("/api/sites");
-          state.sites = data.sites;
-          ui.updated.textContent = `本机更新 ${new Date().toLocaleTimeString("zh-CN", {hour12: false})}`;
-        }
+        const data = await api("/api/sites");
+        state.sites = data.sites;
+        ui.updated.textContent = `本机更新 ${new Date().toLocaleTimeString("zh-CN", {hour12: false})}`;
         if (state.job.error) showNotice(state.job.error);
         render();
         schedulePoll();

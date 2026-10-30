@@ -379,6 +379,33 @@ def test_background_job_polling_is_bounded_and_stops_when_hidden():
     """)
 
 
+def test_busy_poll_refreshes_saved_site_results_without_requesting_more_site_work():
+    run_ui("""
+      handler = request => request.url === '/api/sites'
+        ? response(JSON.parse(JSON.stringify({sites}))) : null;
+      job.running = true; job.kind = 'run';
+      await element('refresh').emit('click');
+      sites[0].last_result = {state: 'success', day: today, reward: 5,
+        reward_unit: 'quota', message: 'FIRST-SITE-CONFIRMED'};
+      assert.ok(!row('safe').textContent.includes('FIRST-SITE-CONFIRMED'));
+      const beforePoll = requests.length;
+      const [id, timer] = [...timers.entries()][0]; timers.delete(id);
+      await timer.fn(); await settle();
+      assert.deepEqual(requests.slice(beforePoll).map(request => [request.url, request.method]),
+        [['/api/job', 'GET'], ['/api/sites', 'GET']]);
+      assert.ok(row('safe').textContent.includes('FIRST-SITE-CONFIRMED'));
+      assert.ok(row('safe').textContent.includes('5 quota'));
+      assert.equal(element('job-status').dataset.running, 'true');
+      assert.equal(action('safe', 'execute').disabled, true);
+      assert.equal(timers.size, 1);
+      assert.deepEqual(mutations(), []);
+      job.running = false;
+      const [lastId, lastTimer] = [...timers.entries()][0]; timers.delete(lastId);
+      await lastTimer.fn(); await settle();
+      assert.equal(timers.size, 0, 'Finished jobs must stop polling');
+    """)
+
+
 def test_launcher_detects_the_app_and_never_kills_or_duplicates_it():
     source = asset("scripts/start.ps1")
     assert "$PSScriptRoot" in source and "pythonw.exe" in source

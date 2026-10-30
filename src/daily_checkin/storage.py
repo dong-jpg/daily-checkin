@@ -18,6 +18,13 @@ RESULT_STATES = TERMINAL_STATES | {
 }
 
 
+def _retry_delay(observation: Observation) -> int:
+    delay = observation.retry_after
+    if type(delay) is int and delay > 0:
+        return delay
+    return 600 if observation.state == "rate_limited" else 0
+
+
 def default_data_dir() -> Path:
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "DailyCheckin"
@@ -195,6 +202,10 @@ class Store:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (site_id, uid, day)
                 );
+                CREATE TABLE IF NOT EXISTS cooldowns (
+                    site_id TEXT NOT NULL, uid TEXT NOT NULL, read_retry_at REAL NOT NULL,
+                    PRIMARY KEY (site_id, uid)
+                );
             """)
         if os.name != "nt":
             self.path.chmod(0o600)
@@ -281,8 +292,30 @@ class Store:
             row = db.execute("SELECT * FROM receipts WHERE site_id=? AND uid=? AND day=?", (site_id, uid, day)).fetchone()
         return dict(row) if row else None
 
+    @staticmethod
+    def _read_allowed(db, site_id: str, uid: str, now: float) -> bool:
+        row = db.execute("SELECT read_retry_at FROM cooldowns WHERE site_id=? AND uid=?",
+                         (site_id, uid)).fetchone()
+        return row is None or now >= row["read_retry_at"]
+
+    def can_read(self, site_id: str, uid: str, now: float) -> bool:
+        # A mutation's default cooldown must not delay its first recovery read.
+        with self._connection() as db:
+            return self._read_allowed(db, site_id, uid, now)
+
+    @staticmethod
+    def _record_read_cooldown(db, site_id: str, uid: str, observation: Observation, now: float) -> None:
+        delay = _retry_delay(observation)
+        if delay:
+            db.execute("""INSERT INTO cooldowns(site_id,uid,read_retry_at) VALUES(?,?,?)
+                       ON CONFLICT(site_id,uid) DO UPDATE SET
+                       read_retry_at=MAX(cooldowns.read_retry_at,excluded.read_retry_at)""",
+                       (site_id, uid, now + delay))
+
     def can_attempt(self, site_id: str, uid: str, day: str, now: float) -> bool:
         with self._connection() as db:
+            if not self._read_allowed(db, site_id, uid, now):
+                return False
             row = db.execute("SELECT * FROM receipts WHERE site_id=? AND uid=? AND day=?",
                              (site_id, uid, day)).fetchone()
             if row and (row["state"] in TERMINAL_STATES or row["attempts"] >= 3):
@@ -297,11 +330,12 @@ class Store:
             raise ValueError("Only transient preflight failures consume retries")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._record_read_cooldown(db, site_id, uid, observation, now)
             row = db.execute("SELECT * FROM receipts WHERE site_id=? AND uid=? AND day=?",
                              (site_id, uid, day)).fetchone()
             if row and (row["state"] in TERMINAL_STATES or row["attempts"] >= 3 or now < row["retry_at"]):
                 return
-            retry_at = now + max(600, observation.retry_after or 0)
+            retry_at = now + max(600, _retry_delay(observation))
             db.execute("""INSERT INTO receipts(site_id,uid,day,state,message,attempts,last_attempt,retry_at,updated_at)
                        VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(site_id,uid,day) DO UPDATE SET
                        state=excluded.state,message=excluded.message,attempts=receipts.attempts+1,
@@ -317,6 +351,8 @@ class Store:
                 raise ValueError("Mutation identity is not the bound account")
             config = self._decode(account)
             if not config.enabled or (expected_version is not None and config.version != expected_version):
+                return False
+            if not self._read_allowed(db, site_id, uid, now):
                 return False
             row = db.execute("SELECT * FROM receipts WHERE site_id=? AND uid=? AND day=?", (site_id, uid, day)).fetchone()
             if row and (row["state"] in TERMINAL_STATES or row["attempts"] >= 3):
@@ -336,13 +372,15 @@ class Store:
     def record_result(self, site_id: str, uid: str, day: str, observation: Observation, now: float) -> None:
         if observation.state not in RESULT_STATES:
             raise ValueError("Invalid result state")
-        retry_at = now + max(0, observation.retry_after or 0)
+        retry_at = now + _retry_delay(observation)
         with self._connection() as db:
+            self._record_read_cooldown(db, site_id, uid, observation, now)
             db.execute("""INSERT INTO receipts(site_id,uid,day,state,message,reward,reward_unit,retry_at,updated_at)
                        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(site_id,uid,day) DO UPDATE SET
                        state=excluded.state,message=excluded.message,reward=excluded.reward,
                        reward_unit=excluded.reward_unit,retry_at=MAX(receipts.retry_at,excluded.retry_at),
-                       updated_at=excluded.updated_at""",
+                       updated_at=excluded.updated_at
+                       WHERE receipts.state NOT IN ('success','already')""",
                        (site_id, uid, day, observation.state, observation.message[:300], observation.reward,
                         observation.reward_unit, retry_at, now))
 

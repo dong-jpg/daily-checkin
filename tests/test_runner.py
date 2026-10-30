@@ -4,12 +4,23 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from daily_checkin.locking import BusyError, ProcessLock
-from daily_checkin.models import Challenge, CheckinError, Identity, Observation, SiteConfig
+from daily_checkin.models import Challenge, CheckinError, HttpResponse, Identity, Observation, SiteConfig
 from daily_checkin.runner import Runner
 from daily_checkin.storage import Store
 
 NOW = datetime(2026, 10, 30, 2, tzinfo=timezone.utc)
 DAY = "2026-10-30"
+
+
+class Clock:
+    def __init__(self, now=NOW):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
 
 
 class Scenario:
@@ -264,3 +275,316 @@ def test_unknown_identity_read_is_retryable_not_a_lost_post(setup):
     scenario.identity_error = CheckinError("uncertain", "unrecognized response")
     assert runner.run(execute=True)[0].state == "failed"
     assert store.receipt("test", "7", DAY)["state"] == "failed"
+
+
+@pytest.mark.parametrize("as_error", [False, True])
+def test_pending_rate_limit_preserves_barrier_and_blocks_reads_after_restart(setup, as_error):
+    store, scenario, runner = setup
+    assert store.begin_attempt("test", "7", DAY, NOW.timestamp() - 60)
+    scenario.statuses = [CheckinError("rate_limited", "PRIVATE-PROVIDER-KEY", retry_after=3600)
+                         if as_error else Observation("rate_limited", day=DAY, retry_after=3600)]
+    runner.run(execute=True)
+    receipt = store.receipt("test", "7", DAY)
+    assert receipt["state"] == "uncertain"
+    assert receipt["retry_at"] == NOW.timestamp() + 3600
+    assert "PRIVATE-PROVIDER-KEY" not in repr(store.latest_results())
+    restarted = Runner(Store(store.data_dir), Factory(scenario), clock=lambda: NOW + timedelta(seconds=1),
+                       adapter_factory=lambda s, t: t)
+    restarted.run(execute=False)
+    restarted.run(execute=True)
+    assert scenario.opens == 1
+    assert scenario.submissions == []
+    scenario.statuses = [Observation("due", day=DAY)]
+    restarted.clock = lambda: NOW + timedelta(seconds=3600)
+    assert restarted.run(execute=True)[0].state == "uncertain"
+    assert scenario.opens == 2
+    assert scenario.submissions == []
+
+
+@pytest.mark.parametrize("retry_after", [None, 0, -1, True])
+def test_pending_rate_limit_without_valid_wait_uses_conservative_read_cooldown(setup, retry_after):
+    store, scenario, runner = setup
+    assert store.begin_attempt("test", "7", DAY, NOW.timestamp() - 60)
+    scenario.statuses = [Observation("rate_limited", day=DAY, retry_after=retry_after)]
+    runner.run(execute=True)
+    scenario.statuses = [Observation("already", day=DAY)]
+    runner.clock = lambda: NOW + timedelta(seconds=599)
+    runner.run(execute=True)
+    assert scenario.opens == 1
+    runner.clock = lambda: NOW + timedelta(seconds=600)
+    assert runner.run(execute=True)[0].state == "already"
+    assert scenario.opens == 2
+    assert scenario.submissions == []
+
+
+def test_pending_read_cooldown_survives_site_midnight(setup):
+    store, scenario, runner = setup
+    before_midnight = NOW.replace(hour=15, minute=59, second=50)
+    assert store.begin_attempt("test", "7", DAY, before_midnight.timestamp() - 60)
+    runner.clock = lambda: before_midnight
+    scenario.statuses = [Observation("rate_limited", day=DAY, retry_after=3600)]
+    runner.run(execute=True)
+    restarted = Runner(Store(store.data_dir), Factory(scenario),
+                       clock=lambda: before_midnight + timedelta(seconds=900), adapter_factory=lambda s, t: t)
+    restarted.run(execute=False)
+    assert scenario.opens == 1
+    assert store.receipt("test", "7", "2026-10-31") is None
+    assert scenario.submissions == []
+
+
+@pytest.mark.parametrize(("phase", "as_error"), [
+    ("identity", True), ("status", False), ("status", True), ("submit", False), ("submit", True),
+    ("solver", True), ("open", True),
+])
+def test_retry_after_starts_when_result_arrives_not_when_work_begins(setup, phase, as_error):
+    store, scenario, runner = setup
+    clock = Clock()
+    runner.clock = clock
+    rate_limit = CheckinError("rate_limited", "SECRET-PROVIDER-KEY", retry_after=3600)
+
+    def delayed(*args, **kwargs):
+        clock.advance(30)
+        if as_error:
+            raise rate_limit
+        return Observation("rate_limited", day=DAY, retry_after=3600)
+
+    if phase == "solver":
+        store.update_site("test", solver="solverq")
+        scenario.challenge = Challenge("https://example.com/profile", "0x-test")
+
+        class Solver:
+            solve = staticmethod(delayed)
+
+        runner.solver = Solver()
+    elif phase == "open":
+        @contextmanager
+        def open_site(site):
+            delayed()
+            yield scenario
+        runner.transport_factory.open = open_site
+    else:
+        setattr(scenario, phase, delayed)
+    result = runner.run(execute=True)[0]
+    receipt = store.receipt("test", "7", DAY)
+    assert receipt["retry_at"] == (NOW + timedelta(seconds=3630)).timestamp()
+    assert receipt["updated_at"] == clock.now.timestamp()
+    if phase == "submit":
+        assert receipt["last_attempt"] == NOW.timestamp()
+    assert not store.can_read("test", "7", receipt["retry_at"] - 1)
+    assert store.can_read("test", "7", receipt["retry_at"])
+    assert result.day == DAY
+    assert "SECRET-PROVIDER-KEY" not in repr(result) + repr(store.latest_results())
+
+
+def test_error_wait_is_anchored_before_slow_browser_cleanup(setup):
+    store, scenario, runner = setup
+    clock = Clock()
+    runner.clock = clock
+
+    def identity():
+        clock.advance(30)
+        raise CheckinError("rate_limited", "SECRET-PROVIDER-KEY", retry_after=3600)
+
+    @contextmanager
+    def open_site(site):
+        try:
+            yield scenario
+        finally:
+            clock.advance(20)
+
+    scenario.identity = identity
+    runner.transport_factory.open = open_site
+    runner.run(execute=True)
+    assert clock.now == NOW + timedelta(seconds=50)
+    assert store.receipt("test", "7", DAY)["retry_at"] == (NOW + timedelta(seconds=3630)).timestamp()
+
+
+@pytest.mark.parametrize("as_error", [False, True])
+def test_immediate_reconciliation_rate_limit_is_persisted_from_receipt(setup, as_error):
+    store, scenario, runner = setup
+    clock = Clock()
+    runner.clock = clock
+    scenario.submission = Observation("uncertain", day=DAY)
+    calls = []
+
+    def status(day):
+        calls.append(day)
+        if len(calls) == 1:
+            return Observation("due", day=day)
+        clock.advance(30)
+        if as_error:
+            raise CheckinError("rate_limited", "SECRET-PROVIDER-KEY", retry_after=3600)
+        return Observation("rate_limited", day=day, retry_after=3600)
+
+    scenario.status = status
+    assert runner.run(execute=True)[0].state == "uncertain"
+    receipt = store.receipt("test", "7", DAY)
+    assert receipt["retry_at"] == (NOW + timedelta(seconds=3630)).timestamp()
+    assert receipt["state"] == "uncertain"
+    assert receipt["last_attempt"] == NOW.timestamp()
+    clock.advance(1)
+    runner.run(execute=True)
+    assert calls == [DAY, DAY]
+    assert len(scenario.submissions) == 1
+
+
+def test_unknown_submit_with_retry_after_defers_immediate_reconciliation(setup):
+    store, scenario, runner = setup
+    clock = Clock()
+    runner.clock = clock
+    calls = []
+    scenario.on_status = lambda: calls.append(DAY)
+    scenario.submission = Observation("uncertain", day=DAY, retry_after=3600)
+    submit = scenario.submit
+
+    def delayed_submit(*args, **kwargs):
+        clock.advance(30)
+        return submit(*args, **kwargs)
+
+    scenario.submit = delayed_submit
+    assert runner.run(execute=True)[0].state == "uncertain"
+    assert calls == [DAY]
+    assert store.receipt("test", "7", DAY)["retry_at"] == (NOW + timedelta(seconds=3630)).timestamp()
+    assert len(scenario.submissions) == 1
+
+
+@pytest.mark.parametrize("state", ["success", "rate_limited"])
+def test_response_after_site_midnight_keeps_the_original_receipt_day(setup, state):
+    store, scenario, runner = setup
+    clock = Clock(NOW.replace(hour=15, minute=59, second=50))
+    runner.clock = clock
+
+    def submit(day, *, token=None):
+        clock.advance(30)
+        return Observation(state, day=day, retry_after=3600)
+
+    scenario.submit = submit
+    result = runner.run(execute=True)[0]
+    assert result.state == state
+    assert result.day == DAY
+    assert store.receipt("test", "7", "2026-10-31") is None
+    assert store.receipt("test", "7", DAY)["retry_at"] == clock.now.timestamp() + 3600
+
+
+def test_new_day_response_cannot_confirm_previous_day_submission(setup):
+    store, scenario, runner = setup
+    clock = Clock(NOW.replace(hour=15, minute=59, second=50))
+    runner.clock = clock
+
+    def submit(day, *, token=None):
+        clock.advance(30)
+        return Observation("success", day="2026-10-31", reward=5)
+
+    scenario.submit = submit
+    result = runner.run(execute=True)[0]
+    assert result.state == "uncertain"
+    assert result.day == DAY
+    assert store.receipt("test", "7", "2026-10-31") is None
+    assert store.receipt("test", "7", DAY)["state"] == "uncertain"
+
+
+@pytest.mark.parametrize("state", ["success", "already"])
+@pytest.mark.parametrize("typed_error", [True, False])
+def test_browser_cleanup_cannot_erase_confirmed_receipt_or_reward(setup, state, typed_error):
+    store, scenario, runner = setup
+    if state == "already":
+        scenario.statuses = [Observation("already", day=DAY, reward=5)]
+
+    @contextmanager
+    def open_site(site):
+        scenario.opens += 1
+        yield scenario
+        if typed_error:
+            raise CheckinError("failed", "PRIVATE-CLEANUP-KEY")
+        raise RuntimeError("PRIVATE-CLEANUP-KEY")
+
+    runner.transport_factory.open = open_site
+    result = runner.run(execute=True)[0]
+    assert result.state == state
+    assert result.reward == 5
+    assert "browser" in result.message.lower() and "close" in result.message.lower()
+    assert "PRIVATE-CLEANUP-KEY" not in repr(result) + repr(store.latest_results())
+    receipt = store.receipt("test", "7", DAY)
+    assert receipt["state"] == state and receipt["reward"] == 5
+    assert runner.run(execute=True)[0].state == "already"
+    assert scenario.opens == 1
+    assert len(scenario.submissions) == (1 if state == "success" else 0)
+
+
+@pytest.mark.parametrize("submission", [Observation("uncertain", day=DAY), TimeoutError("SECRET")])
+def test_browser_cleanup_keeps_genuinely_unconfirmed_submission_uncertain(setup, submission):
+    store, scenario, runner = setup
+    scenario.submission = submission
+
+    @contextmanager
+    def open_site(site):
+        yield scenario
+        raise CheckinError("failed", "PRIVATE-CLEANUP-KEY")
+
+    runner.transport_factory.open = open_site
+    result = runner.run(execute=True)[0]
+    assert result.state == "uncertain"
+    assert store.receipt("test", "7", DAY)["state"] == "uncertain"
+    assert store.receipt("test", "7", DAY)["reward"] is None
+    assert "PRIVATE-CLEANUP-KEY" not in repr(result) + repr(store.latest_results())
+    runner.run(execute=True)
+    assert len(scenario.submissions) == 1
+
+
+def test_run_callback_receives_each_completed_site_once_after_persistence(setup):
+    store, _, runner = setup
+    store.upsert_sites([SiteConfig("second", "Second", "https://second.example", enabled=False)])
+    published = []
+
+    def on_result(result):
+        if result.site_id == "test":
+            assert store.receipt("test", "7", DAY)["state"] == result.state
+        published.append(result)
+
+    results = runner.run(["test", "test", "second"], execute=True, on_result=on_result)
+    assert published == results
+    assert [(result.site_id, result.state) for result in published] == [("test", "success"), ("second", "skipped")]
+
+
+def test_due_observation_with_retry_after_does_not_start_a_mutation(setup):
+    store, scenario, runner = setup
+    clock = Clock()
+    runner.clock = clock
+    scenario.on_status = lambda: clock.advance(30)
+    scenario.statuses = [Observation("due", day=DAY, retry_after=3600)]
+    assert runner.run(execute=True)[0].state == "rate_limited"
+    assert not scenario.submissions
+    assert store.receipt("test", "7", DAY)["retry_at"] == (NOW + timedelta(seconds=3630)).timestamp()
+
+
+@pytest.mark.parametrize("phase", ["identity", "status"])
+@pytest.mark.parametrize(("retry_header", "seconds"), [("3600", 3600), ("invalid", 600), (None, 600)])
+def test_real_adapter_http_rate_limit_persists_safe_pending_cooldown(setup, phase, retry_header, seconds):
+    store, _, _ = setup
+    clock = Clock()
+    assert store.begin_attempt("test", "7", DAY, NOW.timestamp() - 60)
+    calls = []
+
+    class HttpScenario(Scenario):
+        def request(self, method, path, *, json_body=None, headers=None):
+            calls.append((method, path))
+            assert method == "GET"
+            if path == "/api/user/self" and phase == "status":
+                return HttpResponse(200, {"success": True, "data": {"id": 7}})
+            clock.advance(30)
+            return HttpResponse(429, {"message": "PRIVATE-PROVIDER-KEY"},
+                                headers={"Retry-After": retry_header} if retry_header is not None else {})
+
+    scenario = HttpScenario()
+    runner = Runner(store, Factory(scenario), clock=clock)
+    result = runner.run(execute=True)[0]
+    assert result.state == "rate_limited"
+    receipt = store.receipt("test", "7", DAY)
+    assert receipt["state"] == "uncertain"
+    assert receipt["retry_at"] == clock.now.timestamp() + seconds
+    assert "PRIVATE-PROVIDER-KEY" not in repr(result) + repr(store.latest_results())
+    calls_before = list(calls)
+    clock.advance(1)
+    Runner(Store(store.data_dir), Factory(scenario), clock=clock).run(execute=True)
+    assert calls == calls_before
+    assert scenario.opens == 1

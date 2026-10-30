@@ -1,9 +1,12 @@
 import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
-from daily_checkin.models import Identity, RunResult, SiteConfig
+from daily_checkin.models import Identity, Observation, RunResult, SiteConfig
+from daily_checkin.runner import Runner
 from daily_checkin.storage import Store
 from daily_checkin.web import create_app
 
@@ -14,10 +17,13 @@ class FakeRunner:
         self.gate = threading.Event()
         self.gate.set()
 
-    def run(self, site_ids=None, *, execute=False):
+    def run(self, site_ids=None, *, execute=False, on_result=None):
         self.calls.append((site_ids, execute))
         self.gate.wait(timeout=5)
-        return [RunResult("test", "ready")]
+        result = RunResult("test", "ready")
+        if on_result is not None:
+            on_result(result)
+        return [result]
 
     def login(self, site_id, *, timeout=300):
         self.calls.append(("login", site_id))
@@ -108,3 +114,68 @@ def test_payload_type_cannot_coerce_string_to_execute(setup):
     client, runner, headers = setup
     assert client.post("/api/run", json={"execute": "false"}, headers=headers).status_code == 422
     assert runner.calls == []
+
+
+def test_worker_publishes_first_site_while_second_is_blocked_and_gets_do_no_work(tmp_path):
+    store = Store(tmp_path)
+    store.upsert_sites([SiteConfig(identifier, identifier.title(), f"https://{identifier}.example", expected_uid="7")
+                        for identifier in ("first", "second")])
+    blocked, release = threading.Event(), threading.Event()
+    calls, worker_threads = [], []
+
+    class Transport:
+        def __init__(self, site):
+            self.site = site
+
+        def identity(self):
+            calls.append((self.site.id, "identity"))
+            return Identity("7")
+
+        def status(self, day):
+            calls.append((self.site.id, "status"))
+            if self.site.id == "second":
+                worker_threads.append(threading.current_thread())
+                blocked.set()
+                assert release.wait(10), "Test must release the second site"
+            return Observation("due", day=day)
+
+        def detect_challenge(self):
+            return None
+
+        def submit(self, day, *, token=None):
+            calls.append((self.site.id, "submit"))
+            return Observation("success", day=day, reward=5)
+
+    class Factory:
+        @contextmanager
+        def open(self, site):
+            calls.append((site.id, "open"))
+            yield Transport(site)
+
+    runner = Runner(store, Factory(), clock=lambda: datetime(2026, 10, 30, 2, tzinfo=timezone.utc),
+                    adapter_factory=lambda s, t: t)
+    with TestClient(create_app(tmp_path, runner=runner), base_url="http://127.0.0.1:8769") as client:
+        token = client.get("/api/session").json()["csrf_token"]
+        try:
+            assert client.post("/api/run", json={"execute": True},
+                               headers={"X-Checkin-Token": token}).status_code == 202
+            assert blocked.wait(10), "Worker must reach the second site"
+            snapshot = client.get("/api/job").json()
+            assert snapshot["running"] is True
+            assert [(result["site_id"], result["state"]) for result in snapshot["results"]] == [("first", "success")]
+            assert snapshot["results"][0]["reward"] == 5
+            before_reads = list(calls)
+            for _ in range(3):
+                sites = client.get("/api/sites").json()["sites"]
+                assert sites[0]["last_result"]["state"] == "success"
+                assert client.get("/api/job").json()["running"] is True
+            assert calls == before_reads
+        finally:
+            release.set()
+            for thread in worker_threads:
+                thread.join(timeout=10)
+                assert not thread.is_alive()
+        finished = client.get("/api/job").json()
+        assert finished["running"] is False
+        assert [(result["site_id"], result["state"]) for result in finished["results"]] == [
+            ("first", "success"), ("second", "success")]
