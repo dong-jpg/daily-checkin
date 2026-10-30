@@ -411,6 +411,23 @@ def test_scheduled_task_is_explicit_daily_logon_limited_and_same_data_dir():
     assert "Remove-Item" not in uninstall and "Stop-Process" not in uninstall
 
 
+def test_scheduled_task_allows_battery_power_without_waking_or_changing_power_policy():
+    source = asset("scripts/install-task.ps1")
+    settings_lines = [line for line in source.splitlines()
+                      if line.lstrip().startswith("$Settings = New-ScheduledTaskSettingsSet ")]
+    assert len(settings_lines) == 1
+    parameters = set(re.findall(r"(?<!\w)-([A-Za-z]\w*)", settings_lines[0]))
+    assert {"AllowStartIfOnBatteries", "DontStopIfGoingOnBatteries"} <= parameters
+    assert "WakeToRun" not in parameters
+    assert "powercfg" not in source.lower()
+
+
+def test_schedule_docs_disclose_battery_behavior_and_no_retroactive_rewards():
+    source = asset("README.md")
+    for required in ("电池供电时也允许运行", "不唤醒电脑", "不修改全局电源策略", "没开机", "不会追溯"):
+        assert required in source
+
+
 def test_documentation_discloses_safe_defaults_and_no_invented_acceptance():
     source = asset("README.md")
     for required in ("playwright install chromium", "import-backup", "--execute", "healthy",

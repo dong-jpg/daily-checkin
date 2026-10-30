@@ -34,7 +34,7 @@ if ($PSCmdlet.ShouldProcess("$TaskName ($CurrentUser)", "Register actual daily c
         New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
     )
     $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Limited
-    $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
     Register-ScheduledTask -TaskName $TaskName -TaskPath "\" -Action $Action -Trigger $Triggers -Principal $Principal -Settings $Settings -Description "DailyCheckin: local daily receipt-verified check-ins; user opt-in." -Force | Out-Null
     Write-Output "Installed $TaskName at $DailyAt (Windows local time), plus current-user logon."
     Write-Output "Data directory: $DataDir"

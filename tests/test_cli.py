@@ -49,11 +49,15 @@ def test_invalid_json_does_not_echo_secret_line(tmp_path, capsys):
 
 def test_pythonw_missing_streams_do_not_break_uvicorn(tmp_path, monkeypatch):
     import sys
+    import uvicorn
 
     def server(*args, **kwargs):
         assert sys.stdout is not None
         assert sys.stderr is not None
-        assert sys.stdout.isatty() is False
+        # Windows NUL can report isatty=True; constructing the real formatter
+        # verifies the actual background-start failure without opening a port.
+        config = uvicorn.Config(args[0], **kwargs)
+        assert config.host == "127.0.0.1"
 
     monkeypatch.setattr("uvicorn.run", server)
     monkeypatch.setattr("daily_checkin.web.create_app", lambda *args, **kwargs: object())
