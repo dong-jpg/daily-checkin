@@ -87,8 +87,18 @@ class SiteAdapter:
     def interpret_submit(self, response: HttpResponse, day: str) -> Observation: ...
 
 class SolverService:
-    def __init__(self, data_dir: Path): ...
+    # Optional test DI: client is a synchronous zero-argument factory that
+    # creates a fresh async streaming client (e.g. httpx.AsyncClient) per solve.
+    # The factory runs on the solver's dedicated loop/thread; the solver owns
+    # and closes its response streams and client. Do not pass a client instance
+    # already bound to the caller's loop, or a synchronous/eager HTTP client.
+    # clock is monotonic; sleep is an optional synchronous virtual-clock hook.
+    def __init__(self, data_dir: Path, *, client=None, clock=None, sleep=None): ...
     # Reads env keys, honors site.solver opt-in and shared durable daily budget.
+    # Stays synchronous, including when the caller has a running event loop
+    # (Playwright sync context). Absolute network deadlines include headers and
+    # the full response stream; responses are limited to 128 KiB. Cleanup has
+    # separate finite bounds; the isolated loop is closed and worker joined.
     def solve(self, site: SiteConfig, challenge: Challenge) -> str: ...
     # Never returns secrets. Keys: solverq_configured, pigeon_configured, limit.
     def public_status(self) -> dict: ...

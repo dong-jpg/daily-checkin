@@ -1,9 +1,13 @@
+import asyncio
 import json
 import multiprocessing
 import os
 import sqlite3
+import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from threading import Event
@@ -42,6 +46,22 @@ class Client:
     def __init__(self, *responses):
         self.responses = deque(responses)
         self.calls = []
+        self.closed = False
+
+    def __call__(self):
+        self.closed = False
+        return self
+
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        response = self.request(method, url, **kwargs)
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+    async def aclose(self):
+        self.closed = True
 
     def request(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
@@ -495,9 +515,10 @@ def test_mocktransport_exercises_the_actual_httpx_request_interface(tmp_path, mo
         return httpx.Response(200, json={"errorId": 0, "status": "ready", "solution": {"token": "fixture"}})
 
     clock = Clock()
-    with httpx.Client(transport=httpx.MockTransport(handler), trust_env=False) as client:
-        service = SolverService(tmp_path, client=client, clock=clock, sleep=clock.sleep)
-        assert service.solve(site("pigeon"), CHALLENGE) == "fixture"
+    def factory():
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    service = SolverService(tmp_path, client=factory, clock=clock, sleep=clock.sleep)
+    assert service.solve(site("pigeon"), CHALLENGE) == "fixture"
     assert len(requests) == 2
     assert requests[1].url.query == b"id=fixture-id"
     assert requests[0].headers["Authorization"] == "Bearer synthetic-provider-secret"
@@ -701,3 +722,397 @@ def test_budget_process_gate_is_released_after_initialization_failure(tmp_path, 
         solver_for(tmp_path)
     with ProcessLock(tmp_path / "solver-budget.lock"):
         pass
+
+
+@pytest.mark.parametrize("phase", ["create", "poll"])
+@pytest.mark.parametrize("retry_after", ["3600", "Fri, 30 Oct 2026 01:00:00 GMT"])
+@pytest.mark.parametrize("provider", ["solverq", "pigeon"])
+def test_long_retry_after_returns_cooldown_without_consuming_the_deadline(tmp_path, monkeypatch, phase,
+                                                                       retry_after, provider):
+    from daily_checkin import solvers
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2026-10-30T00:00:00+00:00").astimezone(tz)
+
+    monkeypatch.setattr(solvers, "datetime", FixedDatetime)
+    enabled(monkeypatch, provider)
+    responses = [httpx.Response(429, headers={"Retry-After": retry_after})]
+    if phase == "poll":
+        responses.insert(0, q_created())
+    service, client, clock = solver_for(tmp_path, *responses)
+    with pytest.raises(CheckinError) as error:
+        service.solve(site(provider), CHALLENGE)
+    assert error.value.state == "rate_limited"
+    assert error.value.retry_after >= 3600
+    assert clock.now == ((3 if provider == "solverq" else 1) if phase == "poll" else 0)
+    assert len(client.calls) == (2 if phase == "poll" else 1)
+    create_path = "/createTask" if provider == "solverq" else "/turnstile"
+    assert sum(call[1].endswith(create_path) for call in client.calls) == 1
+
+
+def test_slow_response_body_stops_at_the_total_deadline_not_after_all_chunks(tmp_path, monkeypatch):
+    from daily_checkin.solvers import SolverService
+
+    enabled(monkeypatch)
+    clock = Clock()
+
+    class SlowStream(httpx.AsyncByteStream):
+        chunks = 0
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(11):
+                clock.now += 14
+                self.chunks += 1
+                yield b" "
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = SlowStream()
+    def factory():
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream)), trust_env=False,
+        )
+    service = SolverService(tmp_path, client=factory, clock=clock, sleep=clock.sleep)
+    with pytest.raises(CheckinError):
+        service.solve(site(), CHALLENGE)
+    assert stream.chunks <= 9
+    assert stream.closed
+
+
+def _solver_workers():
+    return [worker for worker in threading.enumerate() if worker.name == "daily-checkin-solver"]
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_native_deadline_cancels_inflight_io_closes_and_joins(tmp_path, monkeypatch, phase):
+    from daily_checkin import solvers
+
+    enabled(monkeypatch)
+    monkeypatch.setattr(solvers, "_TIMEOUT", 0.5)
+    requests, clients = [], []
+    header_cancelled = Event()
+
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+        cancelled = False
+        chunks = 0
+
+        async def __aiter__(self):
+            try:
+                for _ in range(20):
+                    await asyncio.sleep(0.1)
+                    self.chunks += 1
+                    yield b" "
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = SlowStream()
+
+    async def handler(request):
+        requests.append(request)
+        if phase == "headers":
+            try:
+                await asyncio.sleep(20)
+            except asyncio.CancelledError:
+                header_cancelled.set()
+                raise
+        return httpx.Response(200, stream=stream)
+
+    def factory():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+        clients.append(client)
+        return client
+
+    service = solvers.SolverService(tmp_path, client=factory)
+    before = _solver_workers()
+    started = time.monotonic()
+    with pytest.raises(CheckinError) as error:
+        service.solve(site(), CHALLENGE)
+    elapsed = time.monotonic() - started
+    assert error.value.state == "needs_verification"
+    assert len(requests) == 1
+    assert elapsed < 5
+    if phase == "headers":
+        assert header_cancelled.is_set()
+    else:
+        assert stream.cancelled and stream.closed
+        assert stream.chunks < 20
+    assert clients and all(client.is_closed for client in clients)
+    assert _solver_workers() == before
+    time.sleep(0.05)
+    assert len(requests) == 1
+
+
+def test_response_size_is_bounded_without_consuming_the_rest(tmp_path, monkeypatch):
+    from daily_checkin.solvers import SolverService
+
+    enabled(monkeypatch)
+    clock = Clock()
+
+    class LargeStream(httpx.AsyncByteStream):
+        chunks = 0
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(100):
+                self.chunks += 1
+                yield b"x" * (16 * 1024)
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = LargeStream()
+    def factory():
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream)), trust_env=False,
+        )
+    service = SolverService(tmp_path, client=factory, clock=clock, sleep=clock.sleep)
+    with pytest.raises(CheckinError):
+        service.solve(site(), CHALLENGE)
+    assert stream.closed
+    assert stream.chunks <= 9
+
+
+@pytest.mark.parametrize("phase", ["response", "client"])
+def test_cleanup_has_its_own_finite_cancellable_budget(tmp_path, monkeypatch, phase):
+    from daily_checkin import solvers
+
+    enabled(monkeypatch)
+    monkeypatch.setattr(solvers, "_CLEANUP_TIMEOUT", 0.05, raising=False)
+    clock = Clock()
+    cleanup_cancelled = Event()
+    requests = []
+
+    class SlowCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield json.dumps(q_created()).encode()
+
+        async def aclose(self):
+            try:
+                await asyncio.sleep(20)
+            except asyncio.CancelledError:
+                cleanup_cancelled.set()
+                raise
+
+    class SlowCloseClient(httpx.AsyncClient):
+        async def aclose(self):
+            try:
+                await asyncio.sleep(20)
+            except asyncio.CancelledError:
+                cleanup_cancelled.set()
+                await super().aclose()
+                raise
+
+    def handler(request):
+        requests.append(request)
+        if phase == "response":
+            return httpx.Response(200, stream=SlowCloseStream())
+        return httpx.Response(200, json=q_created() if request.url.path == "/createTask" else q_ready())
+
+    client_class = SlowCloseClient if phase == "client" else httpx.AsyncClient
+    def factory():
+        return client_class(transport=httpx.MockTransport(handler), trust_env=False)
+    service = solvers.SolverService(tmp_path, client=factory, clock=clock, sleep=clock.sleep)
+    before = _solver_workers()
+    started = time.monotonic()
+    with pytest.raises(CheckinError):
+        service.solve(site(), CHALLENGE)
+    assert time.monotonic() - started < 3
+    assert cleanup_cancelled.is_set()
+    assert len(requests) == (1 if phase == "response" else 2)
+    assert _solver_workers() == before
+
+
+def test_sync_solve_can_run_from_an_existing_event_loop(tmp_path, monkeypatch):
+    enabled(monkeypatch)
+    service, client, _ = solver_for(tmp_path, q_created(), q_ready())
+
+    async def caller():
+        loop = asyncio.get_running_loop()
+        result = service.solve(site(), CHALLENGE)
+        assert asyncio.get_running_loop() is loop
+        return result
+
+    assert asyncio.run(caller()) == "one-use-fixture-token"
+    assert client.closed
+    assert _solver_workers() == []
+
+
+def test_sync_solve_can_run_inside_real_playwright_sync_context(tmp_path, monkeypatch):
+    from playwright.sync_api import sync_playwright
+
+    enabled(monkeypatch)
+    service, client, _ = solver_for(tmp_path, q_created(), q_ready())
+    with sync_playwright():
+        assert asyncio.get_running_loop().is_running()
+        assert service.solve(site(), CHALLENGE) == "one-use-fixture-token"
+    assert client.closed
+    assert _solver_workers() == []
+
+
+def test_default_network_path_uses_owned_async_client_without_real_network(tmp_path, monkeypatch):
+    from daily_checkin import solvers
+
+    enabled(monkeypatch)
+    clock = Clock()
+    original_async_client = httpx.AsyncClient
+    options, clients = [], []
+
+    def handler(request):
+        return httpx.Response(200, json=q_created() if request.url.path == "/createTask" else q_ready())
+
+    def async_client(**kwargs):
+        options.append(kwargs)
+        client = original_async_client(transport=httpx.MockTransport(handler), **kwargs)
+        clients.append(client)
+        return client
+
+    def forbidden_sync_client(*args, **kwargs):
+        pytest.fail("Synchronous/eager HTTP is forbidden; real networking is disabled")
+
+    monkeypatch.setattr(solvers.httpx, "AsyncClient", async_client)
+    monkeypatch.setattr(solvers.httpx, "Client", forbidden_sync_client)
+    service = solvers.SolverService(tmp_path, clock=clock, sleep=clock.sleep)
+    assert service.solve(site(), CHALLENGE) == "one-use-fixture-token"
+    assert options == [{"follow_redirects": False, "trust_env": False, "timeout": 15}]
+    assert clients[0].is_closed
+
+
+def test_http_deadline_uses_remaining_time_after_budget_reservation(tmp_path, monkeypatch):
+    from daily_checkin import solvers
+
+    enabled(monkeypatch)
+    clock = Clock()
+    cancelled = Event()
+
+    async def handler(request):
+        try:
+            await asyncio.sleep(20)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def factory():
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    service = solvers.SolverService(tmp_path, client=factory, clock=clock, sleep=clock.sleep)
+    reserve = service._reserve
+
+    def delayed_budget():
+        reserve()
+        clock.now += 119.8
+
+    service._reserve = delayed_budget
+    started = time.monotonic()
+    with pytest.raises(CheckinError):
+        service.solve(site(), CHALLENGE)
+    assert time.monotonic() - started < 3
+    assert cancelled.is_set()
+
+
+def test_injected_client_cannot_export_its_own_raw_checkin_error(tmp_path, monkeypatch):
+    enabled(monkeypatch)
+    service, _, _ = solver_for(tmp_path, CheckinError("needs_verification", "fixture-sensitive-provider-body"))
+    with pytest.raises(CheckinError) as error:
+        service.solve(site(), CHALLENGE)
+    assert "fixture-sensitive-provider-body" not in str(error.value)
+
+
+def test_solver_worker_start_failure_is_a_fixed_safe_error(tmp_path, monkeypatch):
+    from daily_checkin import solvers
+
+    enabled(monkeypatch)
+    service, client, _ = solver_for(tmp_path)
+
+    class CannotStart:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("fixture-sensitive-operating-system-error")
+
+    monkeypatch.setattr(solvers, "threading", SimpleNamespace(Event=Event, Thread=CannotStart))
+    with pytest.raises(CheckinError) as error:
+        service.solve(site(), CHALLENGE)
+    assert "fixture-sensitive" not in str(error.value)
+    assert client.calls == []
+
+
+def test_loop_close_error_cannot_leave_the_sync_caller_waiting(tmp_path, monkeypatch):
+    from daily_checkin import solvers
+
+    enabled(monkeypatch)
+    service, _, _ = solver_for(tmp_path, q_created(), q_ready())
+    original_loop = asyncio.new_event_loop
+    events, results = [], []
+
+    def tracked_event():
+        event = Event()
+        events.append(event)
+        return event
+
+    def broken_close_loop():
+        loop = original_loop()
+        close = loop.close
+
+        def broken_close():
+            close()
+            raise RuntimeError("fixture-sensitive-cleanup-error")
+
+        loop.close = broken_close
+        return loop
+
+    def call():
+        try:
+            results.append(service.solve(site(), CHALLENGE))
+        except Exception as error:
+            results.append(error)
+
+    monkeypatch.setattr(solvers.asyncio, "new_event_loop", broken_close_loop)
+    monkeypatch.setattr(solvers, "threading", SimpleNamespace(Event=tracked_event, Thread=threading.Thread))
+    caller = threading.Thread(target=call)
+    caller.start()
+    try:
+        caller.join(timeout=1)
+        stalled = caller.is_alive()
+    finally:
+        # Release the old implementation's missing completion signal so that
+        # the RED test diagnoses the bug without leaking a blocked test thread.
+        for event in events:
+            event.set()
+        caller.join(timeout=3)
+    assert not stalled
+    assert len(results) == 1 and isinstance(results[0], CheckinError)
+    assert "fixture-sensitive" not in str(results[0])
+
+
+def test_each_solve_owns_a_fresh_real_async_client_and_closes_it(tmp_path, monkeypatch):
+    from daily_checkin.solvers import SolverService
+
+    enabled(monkeypatch)
+    clients = []
+    clock = Clock()
+
+    def factory():
+        index = len(clients) + 1
+
+        def handler(request):
+            body = q_created(index) if request.url.path == "/createTask" else q_ready(f"fixture-token-{index}")
+            return httpx.Response(200, json=body)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+        clients.append(client)
+        return client
+
+    service = SolverService(tmp_path, client=factory, clock=clock, sleep=clock.sleep)
+    assert service.solve(site(), CHALLENGE) == "fixture-token-1"
+    assert service.solve(site(), CHALLENGE) == "fixture-token-2"
+    assert len(clients) == 2 and clients[0] is not clients[1]
+    assert all(client.is_closed for client in clients)

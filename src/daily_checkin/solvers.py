@@ -1,11 +1,15 @@
 """Opt-in Turnstile clients with bounded polling and a durable shared budget."""
 
+import asyncio
+import json
 import math
 import os
 import re
 import sqlite3
+import sys
+import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -20,6 +24,9 @@ from .storage import ensure_private_directory
 _TIMEOUT = 120.0
 _BUSY_ATTEMPTS = 3
 _BUDGET_LOCK_WAIT = 10.0
+_CLEANUP_TIMEOUT = 2.0
+_CANCEL_GRACE = 0.1
+_MAX_RESPONSE_BYTES = 128 * 1024
 _KEY_ENV = {"solverq": "DAILY_CHECKIN_SOLVERQ_KEY", "pigeon": "DAILY_CHECKIN_PIGEON_KEY"}
 _BASE = {"solverq": "https://solver.000.moe", "pigeon": "https://cloudflare.pigeonw.com"}
 _INTERVAL = {"solverq": 3, "pigeon": 1}
@@ -32,9 +39,13 @@ _QUOTA = {"ERROR_ZERO_BALANCE", "ERROR_DAILY_LIMIT", "ERROR_DAILY_LIMIT_EXCEEDED
 _UNSUPPORTED = {"ERROR_TASK_NOT_SUPPORTED", "ERROR_WRONG_PAGEURL", "ERROR_WRONG_CAPTCHA_ID"}
 
 
+class _SolverError(CheckinError):
+    """Only locally constructed, fixed-text errors may cross the worker boundary."""
+
+
 def _fail(state="needs_verification", message="The verification service did not return a usable token.",
           retry_after=None) -> CheckinError:
-    return CheckinError(state, message, retry_after)
+    return _SolverError(state, message, retry_after)
 
 
 def _limit() -> int:
@@ -65,6 +76,47 @@ class _Busy(Exception):
         self.retry_after = retry_after
 
 
+def _consume_task(task):
+    if not task.cancelled():
+        task.exception()
+
+
+async def _bounded(awaitable, timeout: float, *, cancel_grace=_CANCEL_GRACE):
+    task = asyncio.create_task(awaitable)
+    task.add_done_callback(_consume_task)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=max(0, timeout))
+    except BaseException:
+        task.cancel()
+        await asyncio.wait({task}, timeout=cancel_grace)
+        raise
+    if not done:
+        task.cancel()
+        await asyncio.wait({task}, timeout=cancel_grace)
+        raise TimeoutError
+    return task.result()
+
+
+async def _finish_cleanup(operation, *, preserve_error=False):
+    try:
+        await _bounded(operation(), _CLEANUP_TIMEOUT)
+    except Exception:
+        if not preserve_error:
+            raise _fail("needs_verification", "The verification service cleanup could not be completed.") from None
+
+
+async def _settle_loop(loop):
+    pending = asyncio.all_tasks(loop) - {asyncio.current_task()}
+    for task in pending:
+        task.cancel()
+        task.add_done_callback(_consume_task)
+    if pending:
+        _, remaining = await asyncio.wait(pending, timeout=_CLEANUP_TIMEOUT)
+        for task in remaining:
+            task.cancel()
+    await _finish_cleanup(loop.shutdown_asyncgens)
+
+
 class SolverService:
     def __init__(self, data_dir: Path, *, client=None, clock=None, sleep=None):
         self.data_dir = Path(data_dir)
@@ -73,7 +125,7 @@ class SolverService:
         self._budget_lock_path = self.data_dir / "solver-budget.lock"
         self._client = client
         self._clock = clock or time.monotonic
-        self._sleep = sleep or time.sleep
+        self._sleep = sleep
         try:
             with self._budget_guard():
                 if self._budget_dir.is_symlink():
@@ -174,10 +226,20 @@ class SolverService:
             raise _fail("needs_verification", "The verification service timed out.")
         return remaining
 
-    def _wait(self, delay: float, deadline: float) -> None:
+    async def _wait(self, delay: float, deadline: float) -> None:
         remaining = self._remaining(deadline)
-        self._sleep(min(delay, remaining))
+        if self._sleep is None:
+            await asyncio.sleep(min(delay, remaining))
+        else:
+            self._sleep(min(delay, remaining))
+            await asyncio.sleep(0)
         self._remaining(deadline)
+
+    def _busy_delay(self, retry_after: int | None, interval: int, deadline: float) -> float:
+        delay = retry_after or interval
+        if delay >= deadline - self._clock():
+            raise _fail("rate_limited", "The verification service is busy.", math.ceil(delay))
+        return delay
 
     @staticmethod
     def _retry_after(response) -> int | None:
@@ -213,26 +275,69 @@ class SolverService:
             raise _fail("unsupported", "The verification service does not support this challenge.")
         raise _fail()
 
-    def _request(self, client, provider: str, method: str, endpoint: str, *, deadline: float,
-                 key: str, body=None, params=None) -> dict:
-        kwargs = {"timeout": min(15, self._remaining(deadline)), "follow_redirects": False}
+    async def _request(self, client, provider: str, method: str, endpoint: str, *, deadline: float,
+                       key: str, body=None, params=None) -> dict:
+        remaining = self._remaining(deadline)
+        kwargs = {"timeout": min(15, remaining), "follow_redirects": False,
+                  "headers": {"Accept-Encoding": "identity"}}
         if provider == "pigeon":
-            kwargs["headers"] = {"Authorization": "Bearer " + key}
+            kwargs["headers"]["Authorization"] = "Bearer " + key
         if body is not None:
             kwargs["json"] = body
         if params is not None:
             kwargs["params"] = params
+        manager = None
+        entered = False
+
+        async def read_response():
+            nonlocal manager, entered
+            manager = client.stream(method, _BASE[provider] + endpoint, **kwargs)
+            response = await manager.__aenter__()
+            entered = True
+            if response.status_code in {401, 403}:
+                raise _fail("needs_verification", "The verification service credentials were rejected.")
+            if response.status_code == 402:
+                raise _fail("rate_limited", "The verification service quota is unavailable.", _until_next_day())
+            retry_after = self._retry_after(response)
+            if response.status_code in {429, 503} and retry_after is not None:
+                if retry_after >= deadline - self._clock():
+                    raise _Busy(retry_after)
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise _fail()
+            length = response.headers.get("content-length", "")
+            if re.fullmatch(r"[0-9]{1,20}", length) and int(length) > _MAX_RESPONSE_BYTES:
+                raise _fail()
+            content = bytearray()
+            # The raw public stream avoids eager reads and implicit, unbounded
+            # response cleanup. Compression is not accepted for these small JSON bodies.
+            async for chunk in response.stream:
+                self._remaining(deadline)
+                if len(content) + len(chunk) > _MAX_RESPONSE_BYTES:
+                    raise _fail()
+                content.extend(chunk)
+            self._remaining(deadline)
+            return self._response_payload(response, content)
+
         try:
-            response = client.request(method, _BASE[provider] + endpoint, **kwargs)
+            return await _bounded(read_response(), remaining)
+        except (_SolverError, _Busy):
+            raise
+        except TimeoutError:
+            raise _fail("needs_verification", "The verification service timed out.") from None
         except Exception:
             raise _fail("needs_verification", "The verification service request could not be completed.") from None
-        self._remaining(deadline)
+        finally:
+            if entered:
+                await _finish_cleanup(lambda: manager.__aexit__(None, None, None),
+                                      preserve_error=sys.exc_info()[0] is not None)
+
+    def _response_payload(self, response, content: bytes | bytearray) -> dict:
         if response.status_code in {401, 403}:
             raise _fail("needs_verification", "The verification service credentials were rejected.")
         if response.status_code == 402:
             raise _fail("rate_limited", "The verification service quota is unavailable.", _until_next_day())
         try:
-            payload = response.json()
+            payload = json.loads(content)
         except Exception:
             payload = None
         if isinstance(payload, dict):
@@ -248,7 +353,7 @@ class SolverService:
             raise _fail()
         return payload
 
-    def _create(self, client, site: SiteConfig, payload: dict, key: str, deadline: float):
+    async def _create(self, client, site: SiteConfig, payload: dict, key: str, deadline: float):
         provider = site.solver
         body = {"clientKey": key, **payload} if provider == "solverq" else payload
         for attempt in range(_BUSY_ATTEMPTS):
@@ -256,8 +361,9 @@ class SolverService:
             # A failed or busy create is still a reserved attempt; no automatic refunds.
             self._reserve()
             try:
-                data = self._request(client, provider, "POST", "/createTask" if provider == "solverq" else "/turnstile",
-                                     deadline=deadline, key=key, body=body)
+                data = await self._request(client, provider, "POST",
+                                           "/createTask" if provider == "solverq" else "/turnstile",
+                                           deadline=deadline, key=key, body=body)
                 task_id = data.get("taskId")
                 if not (type(task_id) is int and task_id > 0 or isinstance(task_id, str)
                         and re.fullmatch(r"[A-Za-z0-9_-]{1,200}", task_id)):
@@ -266,26 +372,26 @@ class SolverService:
             except _Busy as error:
                 if attempt + 1 == _BUSY_ATTEMPTS:
                     raise _fail("rate_limited", "The verification service is busy.", error.retry_after) from None
-                self._wait(error.retry_after or _INTERVAL[provider], deadline)
+                await self._wait(self._busy_delay(error.retry_after, _INTERVAL[provider], deadline), deadline)
         raise _fail()
 
-    def _poll(self, client, provider: str, task_id, key: str, deadline: float) -> str:
+    async def _poll(self, client, provider: str, task_id, key: str, deadline: float) -> str:
         busy_count = 0
         delay = _INTERVAL[provider]
         for _ in range(math.ceil(_TIMEOUT / _INTERVAL[provider])):
-            self._wait(delay, deadline)
+            await self._wait(delay, deadline)
             try:
                 if provider == "solverq":
-                    data = self._request(client, provider, "POST", "/getTaskResult", deadline=deadline,
-                                         key=key, body={"clientKey": key, "taskId": task_id})
+                    data = await self._request(client, provider, "POST", "/getTaskResult", deadline=deadline,
+                                               key=key, body={"clientKey": key, "taskId": task_id})
                 else:
-                    data = self._request(client, provider, "GET", "/result", deadline=deadline,
-                                         key=key, params={"id": task_id})
+                    data = await self._request(client, provider, "GET", "/result", deadline=deadline,
+                                               key=key, params={"id": task_id})
             except _Busy as error:
                 busy_count += 1
                 if busy_count >= _BUSY_ATTEMPTS:
                     raise _fail("rate_limited", "The verification service is busy.", error.retry_after) from None
-                delay = error.retry_after or _INTERVAL[provider]
+                delay = self._busy_delay(error.retry_after, _INTERVAL[provider], deadline)
                 continue
             delay = _INTERVAL[provider]
             if data.get("status") == "ready":
@@ -309,14 +415,81 @@ class SolverService:
             raise _fail("needs_verification", "The verification service is not configured.")
         payload = self._challenge_payload(site, challenge)
         deadline = self._clock() + _TIMEOUT
+        return self._run_worker(lambda: self._solve_async(site, payload, key, deadline), deadline)
+
+    async def _solve_async(self, site, payload, key, deadline):
+        client = None
         try:
-            context = nullcontext(self._client) if self._client is not None else httpx.Client(
+            client = self._client() if self._client is not None else httpx.AsyncClient(
                 follow_redirects=False, trust_env=False, timeout=15,
             )
-            with context as client:
-                task_id = self._create(client, site, payload, key, deadline)
-                return self._poll(client, provider, task_id, key, deadline)
-        except CheckinError:
-            raise
+            task_id = await self._create(client, site, payload, key, deadline)
+            return await self._poll(client, site.solver, task_id, key, deadline)
+        finally:
+            if client is not None:
+                await _finish_cleanup(client.aclose, preserve_error=sys.exc_info()[0] is not None)
+
+    def _run_worker(self, operation, deadline):
+        outcome, control = {}, {}
+        finished, cancelled = threading.Event(), threading.Event()
+
+        async def supervise():
+            remaining = self._remaining(deadline)
+            return await _bounded(operation(), remaining,
+                                  cancel_grace=2 * _CLEANUP_TIMEOUT + _CANCEL_GRACE)
+
+        def worker_main():
+            loop = None
+            try:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                # Only fixed application errors leave this private loop, never
+                # arbitrary exception text from network/background callbacks.
+                loop.set_exception_handler(lambda *_: None)
+                task = loop.create_task(supervise())
+                control.update(loop=loop, task=task)
+                if cancelled.is_set():
+                    task.cancel()
+                outcome["result"] = loop.run_until_complete(task)
+            except BaseException as error:
+                outcome["error"] = error
+            finally:
+                try:
+                    if loop is not None:
+                        try:
+                            loop.run_until_complete(_settle_loop(loop))
+                        finally:
+                            try:
+                                loop.close()
+                            finally:
+                                asyncio.set_event_loop(None)
+                except BaseException:
+                    outcome.setdefault("error", _fail("needs_verification",
+                                       "The verification service cleanup could not be completed."))
+                finally:
+                    finished.set()
+
+        try:
+            worker = threading.Thread(target=worker_main, name="daily-checkin-solver", daemon=False)
+            worker.start()
         except Exception:
+            raise _fail("needs_verification", "The verification service worker could not be started.") from None
+        try:
+            finished.wait()
+        except BaseException:
+            cancelled.set()
+            if "loop" in control:
+                try:
+                    control["loop"].call_soon_threadsafe(control["task"].cancel)
+                except RuntimeError:
+                    pass
+            finished.wait()
+            raise
+        finally:
+            worker.join()
+        error = outcome.get("error")
+        if isinstance(error, _SolverError):
+            raise error from None
+        if error is not None:
             raise _fail("needs_verification", "The verification service request could not be completed.") from None
+        return outcome["result"]

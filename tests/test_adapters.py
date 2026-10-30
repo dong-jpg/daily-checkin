@@ -51,8 +51,7 @@ def adapter_for(family="newapi", *responses, **changes):
 
     transport = Transport(*responses)
     adapter = SiteAdapter(site_for(family, **changes), transport)
-    if family == "agentrouter":
-        adapter._current_day = lambda: DAY
+    adapter._current_day = lambda: DAY
     return adapter, transport
 
 
@@ -635,3 +634,62 @@ def test_sidrune_day_filtered_records_reject_out_of_range_or_unknown_timestamp_s
         {"type": "checkin", "created_at": stamp},
     ]}}))
     assert adapter.status(DAY).state == "uncertain"
+
+
+_UNDATED_RECEIPTS = [
+    ("anyrouter", reply({"success": True, "message": "\u7b7e\u5230\u6210\u529f"})),
+    ("anyrouter", reply({"success": False, "message": "\u4eca\u65e5\u5df2\u7b7e\u5230"})),
+    ("newapi", reply({"success": False, "message": "\u4eca\u65e5\u5df2\u7b7e\u5230"})),
+    ("welfare", reply({"success": False, "message": "\u4eca\u65e5\u5df2\u7b7e\u5230\uff0c\u660e\u5929\u518d\u6765\u5427"},
+                       status=400)),
+]
+
+
+@pytest.mark.parametrize("family,response", _UNDATED_RECEIPTS)
+def test_undated_post_crossing_midnight_cannot_credit_the_old_day(family, response):
+    adapter, transport = adapter_for(family, response)
+    current = [DAY]
+    request = transport.request
+
+    def crossing_request(*args, **kwargs):
+        current[0] = "2026-10-31"
+        return request(*args, **kwargs)
+
+    adapter._current_day = lambda: current[0]
+    transport.request = crossing_request
+    result = adapter.submit(DAY)
+    assert result.state == "uncertain"
+    assert [call[0] for call in transport.calls] == ["POST"]
+
+
+@pytest.mark.parametrize("family,response", _UNDATED_RECEIPTS)
+def test_pure_parser_cannot_attribute_undated_text_to_a_different_current_day(family, response):
+    adapter, _ = adapter_for(family)
+    adapter._current_day = lambda: "2026-10-31"
+    assert adapter.interpret_submit(response, DAY).state == "uncertain"
+
+
+@pytest.mark.parametrize("family,response", _UNDATED_RECEIPTS)
+def test_undated_same_day_post_still_uses_only_its_explicit_message(family, response):
+    adapter, _ = adapter_for(family, response)
+    assert adapter.submit(DAY).state in {"success", "already"}
+
+
+def test_explicit_dated_receipt_is_valid_even_when_response_arrives_after_midnight():
+    adapter, transport = adapter_for("newapi", reply({"success": True, "data": {
+        "checkin_date": DAY, "quota_awarded": 5,
+    }}))
+    days = iter([DAY, "2026-10-31"])
+    adapter._current_day = lambda: next(days)
+    result = adapter.submit(DAY)
+    assert (result.state, result.day, result.reward) == ("success", DAY, 5)
+    assert len(transport.calls) == 1
+
+
+def test_agentrouter_explicit_old_day_receipt_survives_a_midnight_response():
+    adapter, _ = adapter_for("agentrouter", log_reply(), reply({"success": True, "data": {
+        "id": 42, "checked_in": True, "checkin_date": DAY,
+    }}), login_method="github")
+    days = iter([DAY, "2026-10-31"])
+    adapter._current_day = lambda: next(days)
+    assert adapter.submit(DAY).state == "success"

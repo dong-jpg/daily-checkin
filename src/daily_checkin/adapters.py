@@ -391,6 +391,9 @@ class SiteAdapter:
         return _observation("success", day, reward=reward)
 
     def interpret_submit(self, response: HttpResponse, day: str) -> Observation:
+        return self._interpret_submit(response, day, undated_day=self._current_day())
+
+    def _interpret_submit(self, response: HttpResponse, day: str, *, undated_day: str | None) -> Observation:
         _validate_day(day)
         if self.site.family not in _FAMILIES:
             return _observation("unsupported", day)
@@ -408,6 +411,8 @@ class SiteAdapter:
             self._assert_uid(data, identity=True)
         if not self._dates_match(body, day) or not self._dates_match(data, day):
             return _observation("uncertain", day)
+        dated = any(key in value for value in (body, data) for key in _DATE_FIELDS + _TIME_FIELDS)
+        can_attribute_day = dated or undated_day == day
         if data.get("enabled") is False or data.get("checkin_enabled") is False:
             return _observation("unsupported", day)
         family = self.site.family
@@ -415,24 +420,24 @@ class SiteAdapter:
         message = message.strip() if isinstance(message, str) else ""
         if type(body.get("success")) is bool:
             if family == "welfare" and response.status == 400 and message in _WELFARE_ALREADY:
-                return _observation("already", day)
+                return _observation("already" if can_attribute_day else "uncertain", day)
             if response.status == 200 and (family == "newapi" and message == _ALREADY
                                            or family == "anyrouter" and message in _ANY_ALREADY):
-                return _observation("already", day)
+                return _observation("already" if can_attribute_day else "uncertain", day)
         if response.status != 200 or not self._envelope_ok(body):
             return _observation("uncertain", day)
         if family == "newapi":
             if data.get("checkin_date") == day:
                 return self._success(data, day)
         elif family == "anyrouter":
-            if _ANY_SUCCESS.fullmatch(message):
+            if _ANY_SUCCESS.fullmatch(message) and can_attribute_day:
                 return self._success(data, day)
         elif family == "sub2api":
             return self._sub2api_result(data, day, submitting=True)
         elif family == "welfare":
             return self._welfare_result(data, day, submitting=True)
         elif family == "agentrouter":
-            if message != "bind" and data.get("checked_in") is True:
+            if message != "bind" and data.get("checked_in") is True and can_attribute_day:
                 if not (self.site.expected_uid or self._identity_uid):
                     return _observation("needs_login", day)
                 if self._assert_uid(data, identity=True) is not None:
@@ -460,8 +465,11 @@ class SiteAdapter:
         if family == "agentrouter":
             return self._submit_login(day)
         body = {"turnstile_token": token or ""} if family in {"sub2api", "sidrune"} else {}
+        started_day = self._current_day()
         response = self._request("POST", path, json_body=body)
-        result = self.interpret_submit(response, day)
+        completed_day = self._current_day()
+        undated_day = day if started_day == completed_day == day else None
+        result = self._interpret_submit(response, day, undated_day=undated_day)
         if family in {"sidrune", "welfare"} and result.state == "uncertain" and response.status == 200:
             envelope = _json_object(response)
             if envelope is not None and self._envelope_ok(envelope):
@@ -476,7 +484,8 @@ class SiteAdapter:
             return status
         if self.site.login_method not in {"github", "linuxdo"}:
             return _observation("unsupported", day)
-        if self._current_day() != day:
+        started_day = self._current_day()
+        if started_day != day:
             return _observation("uncertain", day)
         try:
             response = self.transport.fresh_login(self.site.login_method)
@@ -485,10 +494,10 @@ class SiteAdapter:
             raise _error(state, error.retry_after) from None
         except Exception:
             raise _error("uncertain") from None
-        if self._current_day() != day:
-            return _observation("uncertain", day)
-        result = self.interpret_submit(response, day)
-        if result.state == "uncertain":
+        completed_day = self._current_day()
+        undated_day = day if started_day == completed_day == day else None
+        result = self._interpret_submit(response, day, undated_day=undated_day)
+        if result.state == "uncertain" and undated_day is not None:
             status = self.status(day)
             if status.state == "already":
                 return status
