@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -14,10 +14,12 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from .models import Challenge, CheckinError, SiteConfig
+from .locking import BusyError, ProcessLock
 from .storage import ensure_private_directory
 
 _TIMEOUT = 120.0
 _BUSY_ATTEMPTS = 3
+_BUDGET_LOCK_WAIT = 10.0
 _KEY_ENV = {"solverq": "DAILY_CHECKIN_SOLVERQ_KEY", "pigeon": "DAILY_CHECKIN_PIGEON_KEY"}
 _BASE = {"solverq": "https://solver.000.moe", "pigeon": "https://cloudflare.pigeonw.com"}
 _INTERVAL = {"solverq": 3, "pigeon": 1}
@@ -68,15 +70,39 @@ class SolverService:
         self.data_dir = Path(data_dir)
         self._budget_dir = self.data_dir / "solver-budget"
         self._budget_path = self._budget_dir / "budget.sqlite3"
+        self._budget_lock_path = self.data_dir / "solver-budget.lock"
         self._client = client
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
         try:
-            if self._budget_dir.is_symlink():
-                raise OSError
-            ensure_private_directory(self._budget_dir)
+            with self._budget_guard():
+                if self._budget_dir.is_symlink():
+                    raise OSError
+                ensure_private_directory(self._budget_dir)
         except Exception:
             raise _fail("needs_verification", "The private verification budget is unavailable.") from None
+
+    @contextmanager
+    def _budget_guard(self):
+        # ACL scans and SQLite journal creation/removal share one gate. Keep
+        # it outside the scanned directory and never hold it during HTTP.
+        lock = ProcessLock(self._budget_lock_path)
+        deadline = time.monotonic() + _BUDGET_LOCK_WAIT
+        while True:
+            try:
+                lock.__enter__()
+                break
+            except BusyError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _fail("needs_verification", "The private verification budget is unavailable.") from None
+                # Filesystem contenders use real time, not the injected HTTP
+                # polling clock, which may advance without yielding CPU time.
+                time.sleep(min(0.025, remaining))
+        try:
+            yield
+        finally:
+            lock.__exit__(None, None, None)
 
     def public_status(self) -> dict:
         return {
@@ -90,26 +116,27 @@ class SolverService:
         if limit <= 0:
             raise _fail("rate_limited", "The daily verification budget is exhausted.", _until_next_day())
         try:
-            path = self._budget_path
-            if path.is_symlink():
-                raise OSError
-            db = sqlite3.connect(path, timeout=10)
-            try:
-                if os.name != "nt":
-                    path.chmod(0o600)
-                db.execute("CREATE TABLE IF NOT EXISTS solver_budget (day TEXT PRIMARY KEY, used INTEGER NOT NULL)")
-                db.execute("BEGIN IMMEDIATE")
-                day = _budget_day()
-                row = db.execute("SELECT used FROM solver_budget WHERE day = ?", (day,)).fetchone()
-                if row is not None and (type(row[0]) is not int or row[0] < 0):
-                    raise sqlite3.DatabaseError
-                if row is not None and row[0] >= limit:
-                    raise _fail("rate_limited", "The daily verification budget is exhausted.", _until_next_day())
-                db.execute("INSERT INTO solver_budget (day, used) VALUES (?, 1) "
-                           "ON CONFLICT(day) DO UPDATE SET used = used + 1", (day,))
-                db.commit()
-            finally:
-                db.close()
+            with self._budget_guard():
+                path = self._budget_path
+                if path.is_symlink():
+                    raise OSError
+                db = sqlite3.connect(path, timeout=10)
+                try:
+                    if os.name != "nt":
+                        path.chmod(0o600)
+                    db.execute("CREATE TABLE IF NOT EXISTS solver_budget (day TEXT PRIMARY KEY, used INTEGER NOT NULL)")
+                    db.execute("BEGIN IMMEDIATE")
+                    day = _budget_day()
+                    row = db.execute("SELECT used FROM solver_budget WHERE day = ?", (day,)).fetchone()
+                    if row is not None and (type(row[0]) is not int or row[0] < 0):
+                        raise sqlite3.DatabaseError
+                    if row is not None and row[0] >= limit:
+                        raise _fail("rate_limited", "The daily verification budget is exhausted.", _until_next_day())
+                    db.execute("INSERT INTO solver_budget (day, used) VALUES (?, 1) "
+                               "ON CONFLICT(day) DO UPDATE SET used = used + 1", (day,))
+                    db.commit()
+                finally:
+                    db.close()
         except CheckinError:
             raise
         except Exception:

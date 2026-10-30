@@ -6,6 +6,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from threading import Event
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
@@ -414,14 +416,21 @@ def test_daily_budget_resets_only_when_utc_day_changes(tmp_path, monkeypatch):
 
 
 def _process_solve(data_dir, queue):
-    service, _, _ = solver_for(data_dir, q_created(), q_ready())
     try:
+        service, _, _ = solver_for(data_dir, q_created(), q_ready())
         queue.put(service.solve(site(), CHALLENGE))
     except CheckinError as error:
-        queue.put(error.state)
+        if error.state == "rate_limited":
+            queue.put(error.state)
+        else:
+            queue.put({"state": error.state, "error_class": type(error).__name__,
+                       "cause_class": type(error.__context__).__name__})
+    except Exception as error:
+        queue.put({"state": "unexpected_test_error", "error_class": type(error).__name__})
 
 
-def test_daily_budget_is_atomic_across_processes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("repetition", range(8))
+def test_daily_budget_is_atomic_across_processes(tmp_path, monkeypatch, repetition):
     enabled(monkeypatch)
     monkeypatch.setenv("DAILY_CHECKIN_SOLVER_DAILY_LIMIT", "2")
     context = multiprocessing.get_context("spawn")
@@ -434,8 +443,8 @@ def test_daily_budget_is_atomic_across_processes(tmp_path, monkeypatch):
         for process in processes:
             process.join(timeout=10)
             assert process.exitcode == 0
-        assert results.count("one-use-fixture-token") == 2
-        assert results.count("rate_limited") == 2
+        assert results.count("one-use-fixture-token") == 2, results
+        assert results.count("rate_limited") == 2, results
     finally:
         for process in processes:
             if process.is_alive():
@@ -525,3 +534,170 @@ def test_unexpected_http_client_response_is_also_a_safe_error(tmp_path, monkeypa
     service = SolverService(tmp_path, client=InvalidClient(), clock=clock, sleep=clock.sleep)
     with pytest.raises(CheckinError):
         service.solve(site(), CHALLENGE)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Exercises the actual Windows file-protection race")
+def test_budget_initialization_never_scans_a_concurrent_sqlite_journal(tmp_path, monkeypatch):
+    import ctypes
+
+    from daily_checkin import solvers, storage
+    from daily_checkin.locking import BusyError, ProcessLock
+
+    service, _, _ = solver_for(tmp_path)
+    writing, release_writer, committed, constructor_started = (Event() for _ in range(4))
+    diagnostics = []
+    original_connect = sqlite3.connect
+    original_protect = storage._protect_windows_path
+
+    class PausedConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            result = super().execute(sql, *args, **kwargs)
+            if sql.startswith("INSERT INTO solver_budget"):
+                writing.set()
+                assert release_writer.wait(5), "Synthetic writer was not released"
+            return result
+
+        def commit(self):
+            super().commit()
+            committed.set()
+
+    def connect(*args, **kwargs):
+        return original_connect(*args, **kwargs, factory=PausedConnection)
+
+    def protect(path, *, directory):
+        is_journal = path.name == "budget.sqlite3-journal"
+        if is_journal:
+            # Freeze the real enumeration/CreateFileW gap, then let SQLite
+            # remove its real rollback journal before the protection call.
+            release_writer.set()
+            assert committed.wait(5), "Synthetic journal was not committed"
+        try:
+            original_protect(path, directory=directory)
+        except Exception as error:
+            diagnostics.append({"error_class": type(error).__name__,
+                                "winerror": ctypes.get_last_error(), "is_journal": is_journal})
+            raise
+
+    def initialize():
+        constructor_started.set()
+        return solvers.SolverService(tmp_path, client=Client())
+
+    monkeypatch.setattr(solvers.sqlite3, "connect", connect)
+    monkeypatch.setattr(storage, "_protect_windows_path", protect)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(service._reserve)
+        try:
+            assert writing.wait(5), "Synthetic writer never reached its transaction"
+            constructor = pool.submit(initialize)
+            assert constructor_started.wait(5)
+            # With the fix the writer owns this gate, so initialization cannot
+            # enumerate yet. Without it the protection hook forces the race.
+            try:
+                with ProcessLock(tmp_path / "solver-budget.lock"):
+                    pass
+            except BusyError:
+                release_writer.set()
+            try:
+                constructor.result(timeout=5)
+            except CheckinError:
+                pytest.fail(f"Budget constructor raced with its writer: {diagnostics}", pytrace=False)
+        finally:
+            release_writer.set()
+            writer.result(timeout=5)
+    assert diagnostics == []
+
+
+def test_budget_privacy_and_transaction_hold_the_same_process_gate(tmp_path, monkeypatch):
+    from daily_checkin import solvers
+    from daily_checkin.locking import BusyError, ProcessLock
+
+    enabled(monkeypatch)
+    protected_sections = []
+    original_ensure = solvers.ensure_private_directory
+    original_connect = sqlite3.connect
+
+    def check_gate(section):
+        try:
+            with ProcessLock(tmp_path / "solver-budget.lock"):
+                pytest.fail(f"Budget {section} is not serialized against privacy initialization")
+        except BusyError:
+            protected_sections.append(section)
+
+    def ensure(path):
+        check_gate("permissions")
+        original_ensure(path)
+
+    class CheckedConnection(sqlite3.Connection):
+        def execute(self, *args, **kwargs):
+            check_gate("statement")
+            return super().execute(*args, **kwargs)
+
+        def commit(self):
+            check_gate("commit")
+            return super().commit()
+
+        def close(self):
+            check_gate("close")
+            return super().close()
+
+    def connect(*args, **kwargs):
+        check_gate("connect")
+        return original_connect(*args, **kwargs, factory=CheckedConnection)
+
+    monkeypatch.setattr(solvers, "ensure_private_directory", ensure)
+    monkeypatch.setattr(solvers.sqlite3, "connect", connect)
+    service, _, _ = solver_for(tmp_path, q_created(), q_ready())
+    assert service.solve(site(), CHALLENGE) == "one-use-fixture-token"
+    assert {"permissions", "statement", "commit", "close", "connect"} <= set(protected_sections)
+
+
+@pytest.mark.parametrize("phase", ["constructor", "reservation"])
+def test_budget_process_gate_has_a_bounded_wait(tmp_path, monkeypatch, phase):
+    from daily_checkin import solvers
+    from daily_checkin.locking import ProcessLock
+
+    service, client, _ = solver_for(tmp_path)
+    lock_clock = Clock()
+    monkeypatch.setattr(solvers, "time", SimpleNamespace(monotonic=lock_clock, sleep=lock_clock.sleep))
+    with ProcessLock(tmp_path / "solver-budget.lock"):
+        with pytest.raises(CheckinError) as error:
+            if phase == "constructor":
+                solver_for(tmp_path)
+            else:
+                service._reserve()
+    assert error.value.state == "needs_verification"
+    assert lock_clock.now == pytest.approx(10)
+    assert client.calls == []
+    assert not budget_path(tmp_path).exists()
+
+
+def test_budget_process_gate_is_released_before_provider_http(tmp_path, monkeypatch):
+    from daily_checkin.solvers import SolverService
+    from daily_checkin.locking import ProcessLock
+
+    enabled(monkeypatch)
+
+    class UnlockedClient(Client):
+        def request(self, *args, **kwargs):
+            with ProcessLock(tmp_path / "solver-budget.lock"):
+                return super().request(*args, **kwargs)
+
+    client = UnlockedClient(q_created(), q_ready())
+    clock = Clock()
+    service = SolverService(tmp_path, client=client, clock=clock, sleep=clock.sleep)
+    assert service.solve(site(), CHALLENGE) == "one-use-fixture-token"
+    assert len(client.calls) == 2
+
+
+def test_budget_process_gate_is_released_after_initialization_failure(tmp_path, monkeypatch):
+    from daily_checkin import solvers
+    from daily_checkin.locking import ProcessLock
+
+    def denied(_):
+        raise PermissionError("synthetic-private-path")
+
+    monkeypatch.setattr(solvers, "ensure_private_directory", denied)
+    with pytest.raises(CheckinError):
+        solver_for(tmp_path)
+    with ProcessLock(tmp_path / "solver-budget.lock"):
+        pass
