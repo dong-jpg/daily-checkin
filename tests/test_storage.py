@@ -195,3 +195,76 @@ def test_confirmed_receipts_are_monotonic_and_keep_reward(store, confirmed, late
     store.record_result("test", "7", "2026-10-30", Observation(later), 1002)
     assert store.receipt("test", "7", "2026-10-30") == before
     assert not store.begin_attempt("test", "7", "2026-10-30", 5000)
+
+
+def remove_read_cooldown_tracking(store, *, keep_table):
+    with store._connection() as db:
+        db.execute("DELETE FROM cooldowns" if keep_table else "DROP TABLE cooldowns")
+
+
+@pytest.mark.parametrize("keep_table", [False, True])
+@pytest.mark.parametrize("retry_after", [601, 3600])
+def test_upgrade_recovers_long_wait_across_midnight_and_reopen(store, tmp_path, keep_table, retry_after):
+    # Public writes produce the same uncertain receipt as the old POST-error path.
+    admitted = datetime(2026, 10, 30, 15, 59, 50, tzinfo=timezone.utc).timestamp()
+    assert store.begin_attempt("test", "7", "2026-10-30", admitted)
+    store.record_result("test", "7", "2026-10-30", Observation("uncertain", retry_after=retry_after), admitted)
+    original = store.receipt("test", "7", "2026-10-30")
+    store.record_result("test", "7", "2026-10-31", Observation("due"), admitted + 30)
+    remove_read_cooldown_tracking(store, keep_table=keep_table)
+    deadline = admitted + retry_after
+    for _ in range(3):
+        upgraded = Store(tmp_path)
+        assert upgraded.receipt("test", "7", "2026-10-30") == original
+        assert not upgraded.can_read("test", "7", admitted + 1)
+        assert not upgraded.can_read("test", "7", admitted + 60)
+        assert not upgraded.can_read("test", "7", deadline - 1)
+        assert upgraded.can_read("test", "7", deadline)
+        assert not upgraded.can_attempt("test", "7", "2026-10-31", admitted + 60)
+        assert upgraded.can_attempt("test", "7", "2026-10-31", deadline)
+
+
+@pytest.mark.parametrize("keep_table", [False, True])
+@pytest.mark.parametrize("state", ["pending", "uncertain"])
+def test_upgrade_does_not_turn_default_mutation_wait_into_read_wait(store, tmp_path, keep_table, state):
+    assert store.begin_attempt("test", "7", "2026-10-30", 1000)
+    if state == "uncertain":
+        store.record_result("test", "7", "2026-10-30", Observation("uncertain"), 1001)
+    original = store.receipt("test", "7", "2026-10-30")
+    assert original["retry_at"] == original["last_attempt"] + 600
+    remove_read_cooldown_tracking(store, keep_table=keep_table)
+    for _ in range(2):
+        upgraded = Store(tmp_path)
+        assert upgraded.receipt("test", "7", "2026-10-30") == original
+        assert upgraded.can_read("test", "7", 1002)
+        assert upgraded.can_read("test", "7", 1599)
+        assert not upgraded.can_attempt("test", "7", "2026-10-30", 1600)
+
+
+def test_upgrade_does_not_shorten_an_existing_read_cooldown(store, tmp_path):
+    assert store.begin_attempt("test", "7", "2026-10-30", 1000)
+    store.record_result("test", "7", "2026-10-30", Observation("success", reward=5, retry_after=3600), 1000)
+    original = store.receipt("test", "7", "2026-10-30")
+    # Immutable receipt evidence and a newer independent rate limit can differ.
+    store.record_result("test", "7", "2026-10-30", Observation("rate_limited", retry_after=7200), 1100)
+    assert store.receipt("test", "7", "2026-10-30") == original
+    for _ in range(3):
+        upgraded = Store(tmp_path)
+        assert upgraded.receipt("test", "7", "2026-10-30") == original
+        assert not upgraded.can_read("test", "7", 8299)
+        assert upgraded.can_read("test", "7", 8300)
+
+
+def test_upgrade_groups_legacy_deadlines_by_site_and_account(store, tmp_path):
+    store.upsert_sites([SiteConfig("other", "Other", "https://other.example", expected_uid="7")])
+    for site_id, wait in (("test", 3600), ("other", 7200)):
+        assert store.begin_attempt(site_id, "7", "2026-10-30", 1000)
+        store.record_result(site_id, "7", "2026-10-30", Observation("uncertain", retry_after=wait), 1000)
+    remove_read_cooldown_tracking(store, keep_table=False)
+    upgraded = Store(tmp_path)
+    assert not upgraded.can_read("test", "7", 4599)
+    assert upgraded.can_read("test", "7", 4600)
+    assert not upgraded.can_read("other", "7", 8199)
+    assert upgraded.can_read("other", "7", 8200)
+    assert upgraded.can_read("test", "8", 1001)
+    assert upgraded.can_read("unrelated", "7", 1001)

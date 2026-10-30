@@ -207,6 +207,12 @@ class Store:
                     PRIMARY KEY (site_id, uid)
                 );
             """)
+            # Backfill retained HTTP waits, not the default admission-only delay.
+            db.execute("""INSERT INTO cooldowns(site_id,uid,read_retry_at)
+                       SELECT site_id,uid,MAX(retry_at) FROM receipts
+                       WHERE retry_at > last_attempt + 600 GROUP BY site_id,uid
+                       ON CONFLICT(site_id,uid) DO UPDATE SET
+                       read_retry_at=MAX(cooldowns.read_retry_at,excluded.read_retry_at)""")
         if os.name != "nt":
             self.path.chmod(0o600)
 
