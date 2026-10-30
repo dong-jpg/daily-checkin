@@ -1,0 +1,197 @@
+# Daily Checkin · 每日签到
+
+一个本地优先的每日签到工具：**一站一个绑定账户，以站点明确回执确认结果**。
+Python + Playwright 专用浏览器 + SQLite，附精简中文界面和可选 Windows 计划任务。
+它不做持续保活、注册、多账户养号、密钥分发或跨站资产管理，也不依赖旧版应用运行。
+
+> **全部站点均未真实验收。** 收录、备份中的 healthy、登录成功或 HTTP 200，都不表示签到可用。
+> 首次使用需要你在专用浏览器中登录，并逐站核验身份、签到接口、回执日期及重置时区。
+> 计划任务默认未安装；开发和离线测试不应使用真实账户、调用真实 solver 或实际签到。
+
+## 1. 安装
+
+需要 Python 3.11+、Windows 当前用户桌面会话。首次安装依赖和 Chromium 需要联网。
+以下 PowerShell 命令在项目根目录执行，不修改全局 Python：
+
+```powershell
+Set-Location D:\gitcode\daily-checkin
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+如果使用 uv，可替代前两步安装流程：
+
+```powershell
+uv venv --python 3.11
+uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+.\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+`.venv` 应建在此项目内，Windows 脚本使用这里的 `pythonw.exe`，不依赖当前工作目录或 PATH。
+如果公司策略不允许执行 PowerShell 脚本，请按本机策略操作；也可直接使用命令行入口。
+
+## 2. 初始化与安全导入
+
+```powershell
+$DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir init
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir list
+```
+
+仓库**仅内置 17 个站点的公开配置**，不带登录会话或账户 UID。`init` 和 `list` 只处理本地数据。
+可选导入自己的备份；请传原文件路径，不要把备份复制到仓库：
+
+```powershell
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir import-backup "D:\path\your-backup.json"
+```
+
+- 仅接收 `health.status == "healthy"` 且 `disabled != true` 的记录。
+- 保留原 `automaticExecutionEnabled=false`，不会擅自启用被关掉的自动执行。
+- 只导入白名单元数据：规范化站点地址、显示名、绑定 UID 和启用标记；不导入 token、cookie、密码、余额、备注或任意自定义 URL。
+- 按 origin 合并；已知内置路由优先，已有绑定不允许静默换号。通用导入站点仍需验证兼容性。
+- 本次备份统计为 **29 条、22 条符合过滤条件**；与原 17 个站点有 6 个重合，合并后为 **33 个唯一站点**。这只是元数据统计，不是「33 站稳定可用」的验收结论。
+
+实际账户绑定仅存私有数据目录，不写进 README、源码、测试夹具或版本库。
+重新运行导入是合并，不是删除已有站点；不应把某条备份记录被跳过理解为已删除本地绑定。
+
+## 3. 启动界面与首次登录
+
+前台启动，适合第一次使用与查看错误：
+
+```powershell
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir serve
+```
+
+手动打开 [http://127.0.0.1:8769](http://127.0.0.1:8769)。服务只绑定本机，不自动打开浏览器、登录或签到。
+页面首次加载、搜索、筛选、「刷新列表」只读取本地记录。记录日期可能是上一次运行，不是实时站点状态。
+
+1. 选择站点的登录方式：手动 / LinuxDO / GitHub。
+2. 点「登录 / 处理」，确认后才会打开**工具专用浏览器**，由你完成登录、OAuth 授权、2FA 和人工验证。
+3. 浏览器会话保存在专用 `browser-profile`。它不是、也不会复制日常 Chrome 的默认 profile；你可能需要在这里首次登录 LinuxDO / GitHub。
+4. 身份接口验证通过才绑定账户。若显示账户不匹配，切回原绑定账户；不要编辑数据库来绕过检查。
+5. 先点「查状态」，确认站点和日期行为，再决定是否实际签到。登录成功不代表已签到。
+
+也可通过命令行登录；`SITE_ID` 从 `list` 输出读取：
+
+```powershell
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir login SITE_ID --timeout 300
+```
+
+首次绑定由登录流程核验；安全导入的 expected UID 是既有绑定约束，而不是已验证的浏览器会话。
+遇到待人工验证、OAuth/2FA 或浏览器流程不兼容，界面会保留待处理状态，不会假装登录成功。
+
+### 查询与执行是两件事
+
+```powershell
+# 默认只读：会访问已配置站点核验身份和状态，但不提交签到。
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir run
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir run --site SITE_ID
+
+# 显式许可实际签到；先确认身份与当天回执，再判断是否需要提交。
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir run --site SITE_ID --execute
+```
+
+`--site` 可重复提供；不指定时处理已启用站点。每次 `run` 都是有限的一次运行，不是常驻保活。
+界面的全局和单站签到都需要确认；「查状态」始终为 `execute:false`。
+批量签到不受搜索/筛选影响；UI 会列明实际范围，排除停用、未绑定、已确认和待核对站点。
+
+- `pending` / `uncertain` / `unknown` 是**待核对，不是失败**。先只读查询回执，不能因超时或重启而重复投递。
+- `needs_login` / `needs_verification` 需要人工处理；`identity_mismatch` 需要核对账户。
+- `rate_limited` 应等待站点或服务要求的时间；`unsupported` 不承诺当前适配可用。
+- 奖励只显示明确返回的字段与**原始单位**，不推算余额差、不换算、不做跨站加总；无奖励字段就不虚构数值。
+- 使用各站配置时区。初始时区/重置规则尚未逐站确认，界面会提示；不能通过修改本地日期补领已经错过的站点日期。
+
+手动、计划任务、浏览器登录共用跨进程锁；提交前持久化 pending，崩溃后仅核对，不盲目重投。
+可重试的提交前错误有次数与冷却限制，但不是无限自动重试。不要通过删库/删除回执解除保护。
+
+## 4. 验证服务：默认不使用
+
+每站验证服务默认为 `none`。如确需 SolverQ / Pigeon，由你在本机环境变量中手动配置密钥，再在界面明确选择对应服务。
+**不会读取附件里的 key，也不会从备份、浏览器或旧程序提取 solver 密钥。**
+
+`.env.example` 只是变量名示例；程序和脚本**不会自动加载 `.env`**：
+
+```text
+DAILY_CHECKIN_SOLVERQ_KEY
+DAILY_CHECKIN_PIGEON_KEY
+DAILY_CHECKIN_SOLVER_DAILY_LIMIT
+```
+
+请用你自己的安全方式设置当前进程或当前用户环境变量，不把密钥粘到命令行历史、脚本、仓库或任务参数里。
+界面只显示是否配置，不能查看或编辑密钥。进程级环境变量只影响从该进程启动的应用；计划任务需要自己的用户环境，变更后可能需要重新登录 Windows。
+
+每 UTC 日共享创建请求上限默认 20，设为 0 可停用服务请求；各站仍须单独选择服务。
+创建请求（含繁忙重试）计入上限，轮询与总等待有界，不会无限烧额度。
+外部服务会接收必要的挑战地址/元数据，但不会收到登录 cookie、账户 token 或密码。
+Turnstile token 不是签到回执，不等于绕过整页 Cloudflare；首版不自动迁移 `cf_clearance`，也不静默更换同出口代理/UA。
+
+## 5. Windows 无窗口启动与可选定时任务
+
+### 无窗口服务
+
+```powershell
+.\scripts\start.ps1 -DataDir $DataDir
+```
+
+脚本从自身位置定位项目，用 `.venv\Scripts\pythonw.exe` 隐藏启动，并返回 URL 和新进程 PID，不自动打开用户浏览器。
+它用 `/health` 加 `/api/session` 的结构验证本服务；仅端口可连通或 HTTP 200 不算通过。
+若已有本服务就复用提示，若端口被别的服务占用则退出；不会启动第二个同端口实例或杀已有进程。
+复用已有服务不会改变它的 data-dir。必要时可指定 `-Port 8770`，但通常无需运行多个界面服务。
+
+### 明确启用计划任务
+
+**默认未安装，也不会在安装依赖、启动界面或首次登录时自动注册。**
+在确认站点可用后，只有你明确运行以下脚本才会安装会执行 `run --execute` 的任务：
+
+```powershell
+.\scripts\install-task.ps1 -DataDir $DataDir -DailyAt "10:05"
+```
+
+任务名称固定为 `DailyCheckin.Local.Daily`。使用当前用户、Limited 权限、Interactive 会话，不保存 Windows 密码，不提权。
+触发器为每天 Windows 本地时间 10:05（可修改）及当前用户登录；`StartWhenAvailable` 在条件满足时补跑，`IgnoreNew` 避免重叠实例。
+安装脚本本身不立即启动任务。你需要保持当前用户已登录；休眠、关机、注销、网络或人工验证可能影响执行。
+任务调用相同虚拟环境的 `pythonw.exe`，与 CLI、界面必须使用**同一个 data-dir**，不依赖界面服务常驻。
+支持 `-WhatIf` 预览。它不是 Windows 系统服务，也不保证追补已经错过的一整天奖励。
+
+只移除此项目任务：
+
+```powershell
+.\scripts\uninstall-task.ps1
+```
+
+不会删除其它任务、登录会话、回执或浏览器目录；不会停止已开始的运行。
+要暂不参与某站签到，可以在界面取消该站「启用」。选中「启用」只改变参与范围，不会替你安装计划任务。
+
+### 关闭程序
+
+- 前台 `serve`：在启动它的终端按 `Ctrl+C`。
+- 隐藏启动：在任务管理器「详细信息」核对启动脚本返回的 PID、可执行文件路径与 `daily_checkin ... serve` 命令行，确认属于此项目后结束该进程。不要结束所有 Python/Chrome 进程。
+- 关闭网页只关闭界面，不会停止服务或撤回已发出的签到。停止服务也不等于卸载计划任务。
+- 尽量等待当前工作结束再关闭；若中断发生在请求途中，保留 pending 并通过后续只读查询核对。
+
+## 数据与安全边界
+
+Windows 默认目录为 `%LOCALAPPDATA%\DailyCheckin`；POSIX 使用 `$XDG_DATA_HOME/daily-checkin`，未设置时为 `~/.local/share/daily-checkin`。
+可用全局参数 `--data-dir PATH` 改位置，必须放在子命令前，且让所有入口保持一致。
+运行时数据库、账户绑定、回执、专用浏览器会话与锁都在私有目录，不应放进 Git、公共目录或同步网盘。
+本地权限限制不是对已登录本机用户的加密保险箱；不要把此工具开放给不可信用户。
+
+HTTP 仅绑定 `127.0.0.1`，校验 Host、Origin / Fetch Metadata；POST/PATCH 还需要本机会话 CSRF token。
+不提供任意目标 URL 执行、凭据编辑、远程访问或遥测。静态资源、字体都从本机提供；页面默认不会访问外部站点。
+请勿使用反向代理暴露服务到互联网，也不要为了远程访问关闭这些校验。
+
+**服务器部署不是首版承诺。** 首版面向本机桌面与人工初始登录；无头服务器的 OAuth、2FA、浏览器沙箱、网络出口与长期会话仍需单独设计和验收。
+Linux 运行需要系统依赖、相应桌面/显示环境及本机安全配置；没有附带 Linux 定时或远程登录方案。
+
+## 离线开发验证
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m compileall -q src
+node --check src/daily_checkin/static/app.js
+```
+
+UI 的 JavaScript 行为测试使用离线 DOM/fetch 边界，需要 Node.js；没有 Node.js 会跳过该部分，不等于已验收浏览器交互。
+自动测试结果与真实账户成功是不同证据。源码中的固定响应、测试回执与 localhost fixture 不代表任何真实站点完成签到。
+开发测试不得运行任务安装/卸载脚本，不得用真实账户执行，也不得消耗真实验证服务额度。

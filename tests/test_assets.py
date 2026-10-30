@@ -1,0 +1,426 @@
+"""Offline contracts for the local dashboard and opt-in Windows entrypoints."""
+
+import json
+import re
+import shutil
+import subprocess
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "src" / "daily_checkin" / "static"
+OWNED_ASSETS = [
+    "src/daily_checkin/static/index.html",
+    "src/daily_checkin/static/app.js",
+    "src/daily_checkin/static/styles.css",
+    "scripts/start.ps1",
+    "scripts/install-task.ps1",
+    "scripts/uninstall-task.ps1",
+    "README.md",
+    ".env.example",
+]
+
+
+def asset(path):
+    file = ROOT / path
+    assert file.is_file(), f"Required local asset is not implemented: {path}"
+    return file.read_text(encoding="utf-8-sig")
+
+
+class Tags(HTMLParser):
+    def __init__(self, source):
+        super().__init__()
+        self.tags = []
+        self.feed(source)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+
+
+@pytest.mark.parametrize("path", OWNED_ASSETS)
+def test_required_assets_exist(path):
+    assert asset(path).strip()
+
+
+def test_html_is_accessible_chinese_with_local_assets_only():
+    source = asset("src/daily_checkin/static/index.html")
+    tags = Tags(source).tags
+    assert ("html", {"lang": "zh-CN"}) in tags
+    ids = {attrs["id"] for _, attrs in tags if "id" in attrs}
+    assert {
+        "search", "status-filter", "site-list", "check-all", "execute-all", "refresh",
+        "action-dialog", "confirm-action", "cancel-action", "notice", "job-status",
+    } <= ids
+    assert any(tag == "meta" and attrs.get("name") == "viewport" for tag, attrs in tags)
+    assert any(tag == "dialog" and "aria-labelledby" in attrs for tag, attrs in tags)
+    assert any(attrs.get("role") == "alert" for _, attrs in tags)
+    labels = {attrs.get("for") for tag, attrs in tags if tag == "label"}
+    assert {"search", "status-filter"} <= labels
+    for _, attrs in tags:
+        assert not any(name.startswith("on") for name in attrs)
+        for name in ("src", "href"):
+            assert not re.match(r"(?:https?:)?//", attrs.get(name, ""))
+    assert 'src="/static/app.js"' in source
+    assert 'href="/static/styles.css"' in source
+    assert "尚未真实验收" in source and "时区未确认" in source
+
+
+def test_script_does_not_inject_metadata_or_store_credentials():
+    source = asset("src/daily_checkin/static/app.js")
+    for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
+                   "localStorage", "sessionStorage", "window.open", "location.href =", "setInterval"):
+        assert unsafe not in source
+    assert "textContent" in source
+    assert "X-Checkin-Token" in source
+    assert "csrf_token" in source
+    assert 'credentials: "same-origin"' in source
+    assert 'cache: "no-store"' in source
+    assert "detail" in source
+    assert "visibilitychange" in source
+
+
+def test_css_is_local_responsive_and_respects_reduced_motion():
+    source = asset("src/daily_checkin/static/styles.css")
+    assert not re.search(r"@import|https?://|url\s*\(", source, re.I)
+    assert "--paper:" in source and "--teal:" in source
+    assert "Georgia" in source and "serif" in source
+    assert "@media" in source and "prefers-reduced-motion" in source
+    assert ":focus-visible" in source
+
+
+# A deliberately small DOM/fetch boundary: execute the real app without a browser,
+# remote requests, authenticated sessions, or script-installed scheduled tasks.
+DOM_HARNESS = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase(); this.children = []; this.dataset = {};
+    this.listeners = {}; this.attributes = {}; this.value = ''; this.disabled = false;
+    this.checked = false; this.hidden = false; this.open = false; this._text = '';
+    this.classList = {add() {}, remove() {}, toggle() {}};
+  }
+  set textContent(value) { this._text = String(value ?? ''); this.children = []; }
+  get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+  set innerHTML(_) { throw new Error('Unsafe HTML rendering'); }
+  append(...children) { this.children.push(...children); }
+  appendChild(child) { this.append(child); return child; }
+  replaceChildren(...children) {
+    if (this.children.flatMap(descendants).includes(document.activeElement)) document.activeElement = null;
+    this._text = ''; this.children = children;
+  }
+  setAttribute(key, value) { this.attributes[key] = String(value); }
+  removeAttribute(key) { delete this.attributes[key]; }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  async emit(type) {
+    if (this.disabled && (type === 'click' || type === 'change')) return;
+    const event = {target: this, currentTarget: this, preventDefault() {}};
+    for (const fn of this.listeners[type] ?? []) await fn(event);
+    await settle();
+  }
+  focus() { if (!this.disabled) document.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const elements = new Map();
+const html = fs.readFileSync(HTML_FILE, 'utf8');
+for (const match of html.matchAll(/<([a-z][\w-]*)\b[^>]*\bid="([^"]+)"[^>]*>/gi)) {
+  const element = new Element(match[1]); element.id = match[2];
+  element.disabled = /\sdisabled(?:\s|>|=)/i.test(match[0]);
+  element.hidden = /\shidden(?:\s|>|=)/i.test(match[0]);
+  elements.set(element.id, element);
+}
+function descendants(root) { return [root, ...root.children.flatMap(descendants)]; }
+const document = {
+  hidden: false, activeElement: null, listeners: {},
+  createElement: tag => new Element(tag),
+  createDocumentFragment: () => new Element('fragment'),
+  getElementById(id) {
+    return elements.get(id) ?? [...elements.values()].flatMap(descendants).find(node => node.id === id) ?? null;
+  },
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+};
+const today = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Shanghai'}).format(new Date());
+const sites = [
+  {id: 'safe', name: 'Example <img src=x onerror=alert(1)>', origin: 'https://example.test',
+   enabled: true, bound: true, timezone: 'Asia/Shanghai', timezone_verified: false,
+   login_method: 'manual', solver: 'none', source: 'builtin', family: 'newapi',
+   last_result: {state: 'ready', day: today, message: 'ready'}},
+  {id: 'waiting', name: 'Waiting', origin: 'https://waiting.test',
+   enabled: true, bound: true, timezone: 'Asia/Shanghai', timezone_verified: false,
+   login_method: 'linuxdo', solver: 'none', source: 'import', family: 'newapi',
+   last_result: {state: 'uncertain', day: today, message: 'Unconfirmed <script>alert(1)</script>'}},
+  {id: 'unbound', name: 'Unbound', origin: 'https://unbound.test',
+   enabled: true, bound: false, timezone: 'Asia/Shanghai', timezone_verified: false,
+   login_method: 'github', solver: 'none', source: 'builtin', family: 'newapi', last_result: null},
+];
+const requests = [];
+const timers = new Map(); let timerId = 0;
+let job = {running: false, kind: null, site_id: null, results: [], error: null};
+let handler = null;
+async function fetch(url, options = {}) {
+  const request = {url, method: options.method ?? 'GET', headers: options.headers ?? {},
+                   body: options.body ? JSON.parse(options.body) : null};
+  requests.push(request);
+  if (handler) { const result = await handler(request); if (result) return result; }
+  if (url === '/api/session') return response({csrf_token: 'LOCAL-CSRF-ONLY',
+    solver: {solverq_configured: false, pigeon_configured: true, limit: 20}});
+  if (url === '/api/sites') return response({sites});
+  if (url === '/api/job') return response(job);
+  if (request.method === 'PATCH') {
+    const site = sites.find(item => url === `/api/sites/${item.id}`);
+    Object.assign(site, request.body); return response(site);
+  }
+  return response({accepted: true}, 202);
+}
+function response(body, status = 200) { return {ok: status >= 200 && status < 300, status, json: async () => body}; }
+function element(id) { const node = document.getElementById(id); assert.ok(node, `Missing ${id}`); return node; }
+function row(id) { return descendants(element('site-list')).find(node => node.dataset.siteId === id); }
+function action(id, name) {
+  const found = descendants(row(id)).find(node => node.dataset.action === name);
+  assert.ok(found, `Missing ${name} action for ${id}`); return found;
+}
+function mutations() { return requests.filter(request => request.method !== 'GET'); }
+async function settle() { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); }
+const context = vm.createContext({document, fetch, console, AbortController, URL, Intl, Date,
+  setTimeout(fn, delay) { const id = ++timerId; timers.set(id, {fn, delay}); return id; },
+  clearTimeout(id) { timers.delete(id); },
+});
+vm.runInContext(fs.readFileSync(JS_FILE, 'utf8'), context, {filename: JS_FILE});
+"""
+
+
+def run_ui(scenario):
+    asset("src/daily_checkin/static/index.html")
+    asset("src/daily_checkin/static/app.js")
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed for offline JavaScript event tests")
+    source = (
+        f"const HTML_FILE = {json.dumps(str(STATIC / 'index.html'))};\n"
+        f"const JS_FILE = {json.dumps(str(STATIC / 'app.js'))};\n"
+        + DOM_HARNESS
+        + "\n(async () => { await settle();\n"
+        + scenario
+        + "\n})().catch(error => { console.error(error); process.exitCode = 1; });\n"
+    )
+    result = subprocess.run([node, "--input-type=commonjs", "-"], input=source,
+                            text=True, encoding="utf-8", capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ui_initial_load_reads_only_and_renders_untrusted_text():
+    run_ui("""
+      assert.deepEqual(mutations(), []);
+      assert.ok(requests.some(item => item.url === '/api/session'));
+      assert.ok(requests.some(item => item.url === '/api/sites'));
+      assert.ok(requests.some(item => item.url === '/api/job'));
+      assert.ok(row('safe').textContent.includes('<img src=x onerror=alert(1)>'));
+      assert.ok(row('waiting').textContent.includes('<script>alert(1)</script>'));
+      assert.equal(timers.size, 0, 'Idle UI must not keep polling');
+    """)
+
+
+def test_global_and_single_site_status_requests_are_read_only():
+    run_ui("""
+      await element('check-all').emit('click');
+      let sent = mutations().at(-1);
+      assert.equal(sent.url, '/api/run');
+      assert.equal(sent.body.execute, false);
+      assert.equal(sent.headers['X-Checkin-Token'], 'LOCAL-CSRF-ONLY');
+      await action('safe', 'status').emit('click');
+      sent = mutations().at(-1);
+      assert.deepEqual(sent.body, {site_ids: ['safe'], execute: false});
+    """)
+
+
+@pytest.mark.parametrize("trigger", ["element('execute-all')", "action('safe', 'execute')"])
+def test_execution_requires_explicit_confirmation_and_cancel_never_submits(trigger):
+    run_ui(f"""
+      await {trigger}.emit('click');
+      assert.equal(mutations().length, 0);
+      assert.equal(element('action-dialog').open, true);
+      await element('cancel-action').emit('click');
+      assert.equal(mutations().length, 0);
+      await {trigger}.emit('click');
+      await element('confirm-action').emit('click');
+      const sent = mutations();
+      assert.equal(sent.length, 1);
+      assert.deepEqual(sent[0].body, {{site_ids: ['safe'], execute: true}});
+      assert.equal(sent[0].headers['X-Checkin-Token'], 'LOCAL-CSRF-ONLY');
+    """)
+
+
+@pytest.mark.parametrize("state", ["pending", "uncertain", "unknown", "new_unknown_state", "__proto__", "constructor", ""])
+def test_ambiguous_states_only_offer_read_only_reconciliation(state):
+    run_ui(f"""
+      sites[1].last_result.state = {json.dumps(state)};
+      await element('refresh').emit('click');
+      assert.equal(action('waiting', 'execute').disabled, true);
+      assert.ok(!row('waiting').textContent.includes('失败'));
+      await action('waiting', 'status').emit('click');
+      assert.deepEqual(mutations().at(-1).body, {{site_ids: ['waiting'], execute: false}});
+    """)
+
+
+def test_search_and_filter_do_not_start_work():
+    run_ui("""
+      element('search').value = 'example.test';
+      await element('search').emit('input');
+      assert.ok(row('safe'));
+      assert.equal(row('waiting'), undefined);
+      element('search').value = '';
+      element('status-filter').value = 'uncertain';
+      await element('status-filter').emit('change');
+      assert.ok(row('waiting'));
+      assert.equal(row('safe'), undefined);
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_site_preferences_use_allowlisted_patch_with_csrf():
+    run_ui("""
+      action('safe', 'enabled').checked = false;
+      await action('safe', 'enabled').emit('change');
+      action('safe', 'login_method').value = 'github';
+      await action('safe', 'login_method').emit('change');
+      action('safe', 'solver').value = 'pigeon';
+      await action('safe', 'solver').emit('change');
+      assert.deepEqual(mutations().map(item => item.body), [
+        {enabled: false}, {login_method: 'github'}, {solver: 'pigeon'}]);
+      assert.ok(mutations().every(item => item.method === 'PATCH' &&
+        item.url === '/api/sites/safe' && item.headers['X-Checkin-Token'] === 'LOCAL-CSRF-ONLY'));
+    """)
+
+
+def test_login_is_explicit_not_automatic_navigation():
+    run_ui("""
+      await action('unbound', 'login').emit('click');
+      assert.equal(mutations().length, 0);
+      assert.equal(element('action-dialog').open, true);
+      await element('confirm-action').emit('click');
+      assert.equal(mutations().length, 1);
+      assert.equal(mutations()[0].url, '/api/sites/unbound/login');
+      assert.deepEqual(mutations()[0].body, {});
+    """)
+
+
+def test_failed_post_surfaces_detail_without_automatic_replay():
+    run_ui("""
+      handler = request => request.method === 'POST' ? response({detail: 'SAFE-API-ERROR'}, 409) : null;
+      await action('safe', 'status').emit('click');
+      assert.ok(element('notice').textContent.includes('SAFE-API-ERROR'));
+      assert.equal(mutations().length, 1);
+      assert.equal(timers.size, 0);
+    """)
+
+
+def test_post_transport_failure_requires_a_refresh_before_further_actions():
+    run_ui("""
+      handler = request => { if (request.method === 'POST') throw new Error('CONNECTION-RESET'); };
+      await action('safe', 'execute').emit('click');
+      await element('confirm-action').emit('click');
+      assert.equal(mutations().length, 1);
+      assert.equal(action('safe', 'execute').disabled, true, 'Unknown delivery must gate further mutation');
+      await action('safe', 'execute').emit('click');
+      assert.equal(element('action-dialog').open, false);
+      sites[0].last_result.state = 'pending';
+      await element('refresh').emit('click');
+      assert.equal(action('safe', 'execute').disabled, true);
+      assert.equal(action('safe', 'status').disabled, false);
+      assert.equal(mutations().length, 1);
+    """)
+
+
+def test_keyboard_focus_returns_to_preference_after_save():
+    run_ui("""
+      const field = action('safe', 'login_method');
+      field.focus(); field.value = 'github';
+      await field.emit('change');
+      assert.equal(document.activeElement, action('safe', 'login_method'));
+      assert.equal(document.activeElement.disabled, false);
+    """)
+
+
+def test_network_failure_is_visible_and_stops_polling():
+    run_ui("""
+      handler = () => { throw new Error('PRIVATE-LOW-LEVEL-URL'); };
+      await element('refresh').emit('click');
+      assert.equal(element('notice').hidden, false);
+      assert.ok(element('notice').textContent.length > 0);
+      assert.ok(!element('notice').textContent.includes('PRIVATE-LOW-LEVEL-URL'));
+      assert.equal(timers.size, 0);
+    """)
+
+
+def test_background_job_polling_is_bounded_and_stops_when_hidden():
+    run_ui("""
+      job.running = true; job.kind = 'run';
+      await element('refresh').emit('click');
+      assert.equal(timers.size, 1);
+      assert.ok([...timers.values()][0].delay >= 2000);
+      document.hidden = true;
+      for (const fn of document.listeners.visibilitychange ?? []) await fn();
+      assert.equal(timers.size, 0);
+      document.hidden = false;
+      await element('refresh').emit('click');
+      let count = 0;
+      while (timers.size && count < 150) {
+        const [id, timer] = [...timers.entries()][0]; timers.delete(id);
+        await timer.fn(); await settle(); count++;
+      }
+      assert.ok(count > 0 && count <= 120, 'Polling must have a finite ceiling');
+      assert.equal(timers.size, 0);
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_launcher_detects_the_app_and_never_kills_or_duplicates_it():
+    source = asset("scripts/start.ps1")
+    assert "$PSScriptRoot" in source and "pythonw.exe" in source
+    assert '"daily_checkin"' in source and '"serve"' in source
+    assert "/health" in source and "csrf_token" in source and "/api/session" in source
+    assert "TcpClient" in source and "Mutex" in source
+    assert "--data-dir" in source
+    assert "Stop-Process" not in source and "taskkill" not in source.lower()
+    for line in source.splitlines():
+        if "Start-Process" in line and not line.lstrip().startswith("#"):
+            assert "-WindowStyle Hidden" in line
+
+
+def test_scheduled_task_is_explicit_daily_logon_limited_and_same_data_dir():
+    source = asset("scripts/install-task.ps1")
+    assert "Register-ScheduledTask" in source
+    assert "$PSScriptRoot" in source and "pythonw.exe" in source
+    assert "[System.Security.Principal.WindowsIdentity]::GetCurrent().Name" in source
+    assert "-RunLevel Limited" in source and "-LogonType Interactive" in source
+    assert "-Daily" in source and "-AtLogOn" in source and '"10:05"' in source
+    assert "-StartWhenAvailable" in source and "-MultipleInstances IgnoreNew" in source
+    assert "--data-dir" in source and "--execute" in source
+    assert "Start-ScheduledTask" not in source
+    assert "Start-Process" not in source
+    assert "-RunLevel Highest" not in source
+    uninstall = asset("scripts/uninstall-task.ps1")
+    assert '$TaskName = "DailyCheckin.Local.Daily"' in source
+    assert '$TaskName = "DailyCheckin.Local.Daily"' in uninstall
+    assert "Unregister-ScheduledTask -TaskName $TaskName" in uninstall
+    assert "Remove-Item" not in uninstall and "Stop-Process" not in uninstall
+
+
+def test_documentation_discloses_safe_defaults_and_no_invented_acceptance():
+    source = asset("README.md")
+    for required in ("playwright install chromium", "import-backup", "--execute", "healthy",
+                     "disabled", "17", "22", "29", "33", "LOCALAPPDATA", "Ctrl+C",
+                     "专用浏览器", "未真实验收", "时区", "原始单位", "未安装", "服务器"):
+        assert required in source
+    env = asset(".env.example")
+    assert "DAILY_CHECKIN_SOLVERQ_KEY=" in env
+    assert "DAILY_CHECKIN_PIGEON_KEY=" in env
+    assert "DAILY_CHECKIN_SOLVER_DAILY_LIMIT=" in env
+    for line in env.splitlines():
+        if line.startswith(("DAILY_CHECKIN_SOLVERQ_KEY=", "DAILY_CHECKIN_PIGEON_KEY=")):
+            assert line.endswith("=")

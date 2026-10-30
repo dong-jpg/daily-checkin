@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>每日签到 · Daily Checkin</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#sites-heading">跳到站点列表</a>
+  <div class="page-shell">
+    <header class="masthead">
+      <a class="brand" href="#" aria-label="Daily Checkin 首页">
+        <svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="26" height="26" rx="8" stroke="currentColor" stroke-width="1.5"/>
+          <path d="m10 16 4 4 8-9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Daily Checkin</span>
+      </a>
+      <span class="local-badge"><span class="local-dot" aria-hidden="true"></span>仅在这台电脑</span>
+    </header>
+
+    <main>
+      <section class="intro" aria-labelledby="page-title">
+        <div class="intro-copy">
+          <p class="eyebrow">A LITTLE, EVERY DAY</p>
+          <h1 id="page-title">每日一签，<br>心中有数。</h1>
+          <p class="lede">一站一个账户，一次一个确切结果。<br>只做每日签到，不做持续保活。</p>
+        </div>
+        <div class="intro-aside">
+          <div class="status-heading"><span class="small-label">本机工作台</span><span id="connection-status">正在连接</span></div>
+          <p id="job-status" role="status" aria-live="polite">正在读取本地记录…</p>
+          <dl class="totals" aria-label="站点概览">
+            <div><dd id="site-count">—</dd><dt>已收录</dt></div>
+            <div><dd id="done-count">—</dd><dt>今日已确认</dt></div>
+            <div><dd id="attention-count">—</dd><dt>待处理</dt></div>
+          </dl>
+          <p class="small-note">按各站配置时区计算；不合计跨站奖励。</p>
+        </div>
+      </section>
+
+      <aside class="verification-note" aria-label="使用前须知">
+        <span class="note-mark" aria-hidden="true">i</span>
+        <div><strong>尚未真实验收</strong><p>收录不代表可用。全部站点仍需首次登录和真实账户核验；标有「时区未确认」的站点，请核实每日重置规则。</p></div>
+      </aside>
+
+      <p id="notice" class="notice" role="alert" hidden></p>
+
+      <section class="sites-section" aria-labelledby="sites-heading">
+        <div class="section-heading">
+          <div><p class="eyebrow">YOUR DAILY LIST</p><h2 id="sites-heading">站点清单</h2></div>
+          <div class="batch-actions">
+            <button id="check-all" class="button button-quiet" type="button" disabled>查询已启用站点</button>
+            <button id="execute-all" class="button button-primary" type="button" disabled>签到已就绪站点 <span aria-hidden="true">↗</span></button>
+          </div>
+        </div>
+        <p class="scope-note">查询不会签到。批量签到不受搜索筛选影响，只包括已启用、已绑定且无待核对结果的可操作站点。</p>
+
+        <div class="list-tools">
+          <div class="search-field">
+            <label for="search" class="sr-only">搜索站点名称或域名</label>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <input id="search" type="search" placeholder="搜索名称或域名" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="filter-field">
+            <label for="status-filter">状态</label>
+            <select id="status-filter">
+              <option value="all">全部站点</option>
+              <option value="confirmed">今日已确认</option>
+              <option value="ready">可发起签到</option>
+              <option value="needs_login">待登录</option>
+              <option value="attention">待人工处理</option>
+              <option value="uncertain">待核对 / 结果未知</option>
+              <option value="disabled">已停用</option>
+            </select>
+          </div>
+          <button id="refresh" class="button button-text" type="button">刷新列表</button>
+        </div>
+
+        <div class="list-caption"><span id="visible-count">正在读取站点…</span><span id="last-updated">尚未更新</span></div>
+        <div id="site-list" class="site-list" aria-label="站点及签到操作" aria-busy="true"></div>
+        <div id="empty-state" class="empty-state" hidden><h3 id="empty-title">没有站点</h3><p id="empty-description">请先通过命令行初始化或导入站点。</p></div>
+      </section>
+
+      <section class="help-strip" aria-labelledby="help-heading">
+        <h2 id="help-heading">慢一步，结果更清楚。</h2>
+        <div class="help-columns">
+          <div><h3>第一次使用</h3><p>选择登录方式，再点「登录 / 处理」。仅此操作会打开专用浏览器；请手动完成授权与验证，不会复用日常 Chrome 配置。</p></div>
+          <div><h3>待核对不是失败</h3><p>超时或结果未知时，只查询回执，不重复提交。待人工处理状态会保留；页面关闭也不会自动撤回已发出的请求。</p></div>
+          <div><h3>验证服务按需开启</h3><p id="solver-status">默认不使用外部服务。密钥仅从本机环境变量读取。</p><p>选用服务即允许发送必要的挑战信息，可能产生服务费用；不保证能处理整页验证。</p></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer"><span>LOCAL FIRST. RECEIPTS MATTER.</span><p>启用只改变参与范围，定时任务需另行安装。界面空闲不持续轮询。</p></footer>
+  </div>
+
+  <dialog id="action-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description dialog-safety">
+    <div class="dialog-body">
+      <p class="eyebrow">ONE EXPLICIT STEP</p>
+      <h2 id="dialog-title">确认实际签到</h2>
+      <p id="dialog-description"></p>
+      <ul id="dialog-targets" class="dialog-targets"></ul>
+      <p id="dialog-safety" class="dialog-safety"></p>
+      <div class="dialog-actions">
+        <button id="cancel-action" class="button button-quiet" type="button" autofocus>先不操作</button>
+        <button id="confirm-action" class="button button-primary" type="button">确认签到</button>
+      </div>
+    </div>
+  </dialog>
+  <noscript><p class="noscript-note">此界面需要 JavaScript。也可使用命令行；run 默认只查询，实际签到需显式添加 --execute。</p></noscript>
+</body>
+</html>
