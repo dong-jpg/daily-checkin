@@ -1,0 +1,144 @@
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import threading
+
+import pytest
+
+from linuxdo_reader.browser import BrowserDriver
+from linuxdo_reader.models import Identity, RunOptions
+
+
+@pytest.fixture
+def local_site():
+    fixture = (Path(__file__).parent / "fixtures/discourse.html").read_bytes()
+    state = {"timing": 200, "body": b""}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            data = {
+                "/session/current.json": b'{"current_user":{"id":1,"username":"reader"}}',
+                "/latest.json": (
+                    b'{"topic_list":{"topics":[{"id":10,"category_id":2,"posts_count":2}]}}'
+                ),
+                "/t/10.json": (
+                    b'{"id":10,"post_stream":{"stream":[101,102],'
+                    b'"posts":[{"id":101,"post_number":1}]}}'
+                ),
+                "/u/reader/summary.json": b'{"user_summary":{"posts_read_count":7}}',
+            }.get(self.path, fixture)
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "application/json" if self.path.endswith("json") else "text/html"
+            )
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(state["timing"])
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(state["body"])))
+            self.end_headers()
+            self.wfile.write(state["body"])
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}", state
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+async def test_owned_browser_local_contract(tmp_path, local_site):
+    origin, state = local_site
+    driver = BrowserDriver(tmp_path / "dedicated")
+    driver._test_origin = origin
+    driver._headless = True
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    driver.set_sink(sink)
+    try:
+        await driver.open_login()
+        assert driver.is_open
+        assert f"--user-data-dir={driver.profile_dir}" in driver._process.args
+        assert "--remote-debugging-port=0" in driver._process.args
+        assert await driver.identity() == Identity(1, "reader")
+        assert (await driver.topics(RunOptions()))[0].topic_id == 10
+        assert (await driver.summary(Identity(1, "reader"), 1))["metrics"] == {
+            "posts_read_count": 7
+        }
+        await driver.open_topic(10)
+        await driver._page.set_viewport_size({"width": 900, "height": 160})
+        assert not (await driver.snapshot()).stream_complete
+        await driver._page.set_viewport_size({"width": 900, "height": 600})
+        snap = await driver.snapshot()
+        assert snap.visible_posts == (1, 2)
+        assert snap.unread_posts == (1,)
+        assert snap.marker_supported and snap.stream_complete and snap.at_bottom
+        assert snap.identity == Identity(1, "reader")
+        driver._stream_ids.add(103)
+        assert not (await driver.snapshot()).stream_complete
+        driver._stream_ids.remove(103)
+        await driver._page.locator(".topic-post").first.evaluate(
+            "e => e.parentNode.appendChild(e.cloneNode(true))"
+        )
+        mutated = await driver.snapshot()
+        assert mutated.topic_id is None and not mutated.marker_supported
+        await driver._page.locator(".topic-post").last.evaluate("e => e.remove()")
+        await driver.diagnostic_action("refresh")
+        await driver.diagnostic_action("new_tab")
+        assert len(driver._context.pages) == 1
+        await driver.scroll()
+        await driver._page.locator("#timing").click()
+        for _ in range(50):
+            if any(event.kind == "acknowledged" for event in events):
+                break
+            await asyncio.sleep(0.05)
+        assert any(
+            event.kind == "acknowledged" and event.post_numbers == (1,) for event in events
+        ), events
+        for status, body, reason in [
+            (200, b"<html>not timing</html>", "response_unsupported"),
+            (403, b"<html>forbidden</html>", "forbidden"),
+        ]:
+            events.clear()
+            state.update(timing=status, body=body)
+            await driver._page.locator("#timing").click()
+            for _ in range(50):
+                if events:
+                    break
+                await asyncio.sleep(0.05)
+            assert events[-1].reason == reason
+            assert not any(event.kind == "acknowledged" for event in events)
+        await driver._page.locator(".topic-meta-data").evaluate_all(
+            "els => els.forEach(e => e.remove())"
+        )
+        assert not (await driver.snapshot()).marker_supported
+        await driver._page.locator(".post-stream").evaluate("e => e.remove()")
+        empty = await driver.snapshot()
+        assert empty.topic_id is None and not empty.stream_complete
+        assert not empty.marker_supported
+        await driver.blank()
+        assert driver._page.url == "about:blank"
+        assert await driver.identity() == Identity(1, "reader")
+        await driver.restart()
+        assert driver._page.url == "about:blank"
+        assert not driver.process_exited()
+        driver._process.terminate()
+        await asyncio.wait_for(asyncio.to_thread(driver._process.wait), timeout=10)
+        assert driver.process_exited()
+        await driver.restart()
+        assert driver.is_open and driver._page.url == "about:blank"
+    finally:
+        await driver.close()
+    assert not driver.is_open and not driver.process_exited()
+    assert not driver._tasks
