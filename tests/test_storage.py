@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -130,6 +131,46 @@ def test_record_rejects_raw_dictionary_and_export_is_allowlisted(store):
     assert set(event) <= allowed
     assert "reader" not in str(event)
     assert "user_id" not in event and "origin" not in event
+
+
+def test_evidence_subclass_extra_fields_never_persist_or_export(tmp_path):
+    @dataclass(frozen=True)
+    class ExtendedEvidence(Evidence):
+        cookie: str = "SYNTHETIC_SECRET"
+
+    path = tmp_path / "reader.sqlite3"
+    store = Store(path)
+    try:
+        user, run = bound_run(store)
+        store.record(run["id"], user, ExtendedEvidence("observed", 1001, 42, (1,)))
+        with sqlite3.connect(path) as database:
+            payload = database.execute("SELECT payload FROM events").fetchone()[0]
+        assert "cookie" not in json.loads(payload)
+        assert "SYNTHETIC_SECRET" not in payload
+        assert "cookie" not in store.export_events()[0]
+    finally:
+        store.close()
+
+
+def test_export_scrubs_unknown_fields_from_existing_event_payloads(tmp_path):
+    path = tmp_path / "reader.sqlite3"
+    store = Store(path)
+    try:
+        user, run = bound_run(store)
+        store.record(run["id"], user, Evidence("observed", 1001, 42, (1,)))
+        with sqlite3.connect(path) as database:
+            row_id, payload = database.execute("SELECT id, payload FROM events").fetchone()
+            value = json.loads(payload)
+            value.update(cookie="SYNTHETIC_SECRET", user_id=7, origin="https://linux.do",
+                         run_id="spoofed")
+            database.execute("UPDATE events SET payload = ? WHERE id = ?",
+                             (json.dumps(value), row_id))
+        exported, = store.export_events()
+        assert exported["run_id"] == run["id"]
+        assert not {"cookie", "user_id", "origin"} & exported.keys()
+        assert "SYNTHETIC_SECRET" not in json.dumps(exported)
+    finally:
+        store.close()
 
 
 def test_unknown_wait_needs_explicit_clearance_and_persists(tmp_path):

@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS summaries (
 """
 _QUEUE_STATES = frozenset(("queued", "reading", "partial", "completed", "uncertain", "skipped"))
 _POST_KINDS = ("observed", "acknowledged", "uncertain")
+_EVENT_FIELDS = (
+    "kind", "at", "topic_id", "post_numbers", "status", "reason", "wait_seconds",
+    "visibility", "duration_ms",
+)
 _SHANGHAI = timezone(timedelta(hours=8))
 
 
@@ -225,7 +229,8 @@ class Store:
                     for post in set(event.post_numbers)
                 ])
             self._db.execute("INSERT INTO events(run_id, at, payload) VALUES (?, ?, ?)",
-                             (run_id, event.at, json.dumps(asdict(event))))
+                             (run_id, event.at, json.dumps(
+                                 {key: getattr(event, key) for key in _EVENT_FIELDS})))
             self._prune_events(effective)
 
     def _prune_events(self, now):
@@ -334,5 +339,11 @@ class Store:
     def export_events(self) -> list[dict]:
         with self._transaction():
             self._prune_events(self._get_meta("clock_highwater", 0))
-            return [{"run_id": row["run_id"], **json.loads(row["payload"])}
-                    for row in self._db.execute("SELECT run_id, payload FROM events ORDER BY id")]
+            events = []
+            for row in self._db.execute("SELECT run_id, payload FROM events ORDER BY id"):
+                payload = json.loads(row["payload"])
+                # Older databases may contain fields outside the current export contract.
+                events.append({"run_id": row["run_id"], **{
+                    key: payload[key] for key in _EVENT_FIELDS if key in payload
+                }})
+            return events
