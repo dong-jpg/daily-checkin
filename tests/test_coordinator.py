@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from linuxdo_reader.coordinator import Coordinator
-from linuxdo_reader.models import Evidence, Identity, ReaderError, RunOptions
+from linuxdo_reader.models import Evidence, Identity, ReaderError, RunOptions, Topic
 from linuxdo_reader.storage import Store
 
 from fakes import FakeBrowser, FakeClock, eventually
@@ -51,7 +51,9 @@ async def test_diagnostics_never_scroll_or_poll_summary(rig):
     assert "topics" not in browser.calls
     assert "summary" not in browser.calls
     assert "blank" not in browser.calls
-    assert browser.sink is None
+    assert browser.sink is not None
+    await browser.emit(browser.ack((99,)))
+    assert coordinator.status()["counts"]["acknowledged"] == 2
 
 
 async def test_stop_detaches_document_and_prevents_delayed_scroll(rig):
@@ -144,6 +146,7 @@ async def test_recheck_does_not_automatically_resume(rig):
     await browser.emit(
         Evidence("restriction", clock.time(), status=429, reason="rate_limited", wait_seconds=1)
     )
+    await eventually(lambda: state(coordinator) == "cooldown")
     clock.advance(2)
     await coordinator.command("recheck")
     assert store.restriction(clock.time()) is None
@@ -319,7 +322,7 @@ async def test_unsupported_response_does_not_cycle_live_browser(rig):
     coordinator, browser, _, clock = rig
     await start(coordinator)
     await browser.emit(Evidence("uncertain", clock.time(), reason="response_unsupported"))
-    assert state(coordinator) == "uncertain"
+    await eventually(lambda: state(coordinator) == "uncertain")
     assert "restart" not in browser.calls
 
 
@@ -329,3 +332,367 @@ async def test_numeric_option_payload_cannot_hide_boolean_limit(rig):
     with pytest.raises(ReaderError) as error:
         await coordinator.command("start", {"options": {"max_run_seconds": True}})
     assert error.value.code == "invalid_options"
+
+
+async def test_restriction_callback_inside_start_finishes_independent_cleanup(rig):
+    coordinator, browser, store, clock = rig
+    await prepare(coordinator)
+
+    async def restricted_topics(options):
+        # Mirror _call -> wait_for(browser operation) -> awaited response sink.
+        await asyncio.wait_for(
+            browser.emit(
+                Evidence("restriction", clock.time(), reason="rate_limited", wait_seconds=60)
+            ),
+            timeout=1,
+        )
+        return []
+
+    browser.topics = restricted_topics
+    starting = asyncio.create_task(coordinator.command("start"))
+    await eventually(lambda: store.restriction(clock.time()) is not None)
+    await eventually(lambda: state(coordinator) == "cooldown")
+    await asyncio.wait_for(starting, 0.5)
+    assert "blank" in browser.calls
+    assert "scroll" not in browser.calls
+
+
+@pytest.mark.parametrize("action", ["start", "resume", "recheck", "refresh_summary"])
+async def test_idle_restriction_sink_covers_identity_before_run_attachment(rig, action):
+    coordinator, browser, store, clock = rig
+    await start(coordinator)
+    await coordinator.command("pause")
+    clock.advance(61)
+
+    async def restricted_identity():
+        await browser.emit(
+            Evidence("restriction", clock.time(), reason="rate_limited", wait_seconds=60)
+        )
+        return browser.user
+
+    browser.identity = restricted_identity
+    with pytest.raises(ReaderError):
+        await coordinator.command(action)
+    assert store.restriction(clock.time()) is not None
+    assert state(coordinator) == "paused"
+
+
+@pytest.mark.parametrize("action", ["start", "resume", "diagnose", "refresh_summary", "login"])
+async def test_normal_commands_are_gated_until_stop_cleanup_finishes(rig, action):
+    coordinator, browser, _, _ = rig
+    await start(coordinator)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_blank():
+        entered.set()
+        await release.wait()
+
+    browser.blank = blocked_blank
+    stopping = asyncio.create_task(coordinator.command("stop"))
+    await entered.wait()
+    try:
+        with pytest.raises(ReaderError) as error:
+            await coordinator.command(action)
+        assert error.value.code == "busy"
+    finally:
+        release.set()
+        await stopping
+    assert state(coordinator) == "stopped"
+
+
+async def test_close_joins_cleanup_without_allowing_new_run(rig):
+    coordinator, browser, _, _ = rig
+    await start(coordinator)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_close():
+        entered.set()
+        await release.wait()
+        browser.is_open = False
+
+    browser.close = blocked_close
+    closing = asyncio.create_task(coordinator.command("close"))
+    await entered.wait()
+    try:
+        with pytest.raises(ReaderError) as error:
+            await coordinator.command("start")
+        assert error.value.code == "busy"
+    finally:
+        release.set()
+        await closing
+    assert state(coordinator) == "stopped"
+    assert not browser.is_open
+
+
+async def test_cancelled_stop_client_cannot_cancel_safety_cleanup(rig):
+    coordinator, browser, _, _ = rig
+    await start(coordinator)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_blank():
+        entered.set()
+        await release.wait()
+
+    browser.blank = blocked_blank
+    stopping = asyncio.create_task(coordinator.command("stop"))
+    await entered.wait()
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    release.set()
+    await eventually(lambda: state(coordinator) == "stopped")
+
+
+async def test_short_completed_topics_cannot_bypass_due_rest(rig):
+    coordinator, browser, _, _ = rig
+    browser.topic_list = [Topic(42, 1, 1), Topic(43, 1, 1), Topic(44, 1, 1)]
+    browser.bottom = browser.complete = True
+    browser.snapshot_clock_advance = 2
+    await start(coordinator, rest_after_seconds=1, rest_seconds=10)
+    await eventually(lambda: state(coordinator) == "resting")
+    assert [call for call in browser.calls if isinstance(call, tuple)] == [("topic", 42, 1)]
+
+
+async def test_bottom_settling_cannot_bypass_due_rest(rig):
+    coordinator, browser, _, _ = rig
+    browser.bottom = True
+    browser.snapshot_clock_advance = 2
+    await start(coordinator, rest_after_seconds=1, rest_seconds=10)
+    await eventually(lambda: state(coordinator) == "resting")
+    assert browser.calls[-1] == "blank"
+
+
+async def test_detached_rest_does_not_age_pending_read_watchdog(rig):
+    coordinator, browser, _, clock = rig
+    browser.unread = (1,)
+    browser.snapshot_clock_advance = 2
+    await start(coordinator, rest_after_seconds=1, rest_seconds=60)
+    await eventually(lambda: state(coordinator) == "resting")
+    snapshots = browser.calls.count("snapshot")
+    browser.snapshot_clock_advance = 0
+    browser.unread = ()
+    clock.advance(61)
+    await eventually(lambda: browser.calls.count("snapshot") >= snapshots + 2)
+    assert state(coordinator) == "reading"
+    assert coordinator.status()["counts"]["uncertain"] == 1
+    assert "restart" not in browser.calls
+
+
+@pytest.mark.parametrize("recreate", [False, True])
+async def test_resume_restores_exact_pending_subset_despite_optimistic_marker(rig, recreate):
+    coordinator, browser, store, clock = rig
+    browser.visible = (1, 2, 5, 8)
+    browser.unread = (2, 5)
+    await start(coordinator)
+    await eventually(lambda: coordinator.status()["counts"]["observed"] == 4)
+    await browser.emit(browser.ack((2,)))
+    await coordinator.command("pause")
+    run_id = coordinator.status()["run"]["id"]
+    assert store.queue(run_id)[0]["next_post"] == 5
+    browser.unread = ()
+    browser.bottom = browser.complete = True
+    if recreate:
+        await coordinator.shutdown()
+        coordinator = Coordinator(store, browser, clock=clock.time, monotonic=clock.monotonic)
+    try:
+        await coordinator.command("resume")
+        await eventually(lambda: state(coordinator) in {"settling", "completed"})
+        assert state(coordinator) == "settling"
+        assert coordinator.status()["counts"]["uncertain"] == 1
+        assert store.queue(run_id)[0]["state"] != "completed"
+        await browser.emit(browser.ack((5,)))
+        await eventually(lambda: state(coordinator) == "completed")
+        assert coordinator.status()["counts"]["acknowledged"] == 2
+        assert coordinator.status()["counts"]["uncertain"] == 0
+    finally:
+        if recreate:
+            await coordinator.shutdown()
+
+
+@pytest.mark.parametrize("action", ["refresh", "new_tab", "restart"])
+async def test_manual_diagnostic_controls_work_during_passive_diagnosis(rig, action):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    run_id = coordinator.status()["run"]["id"]
+    await coordinator.command("diagnostic_" + action)
+    assert ("diagnostic", action) in browser.calls
+    assert coordinator.status()["run"]["id"] == run_id
+    assert state(coordinator) == "diagnosing"
+    assert "topics" not in browser.calls
+    assert "scroll" not in browser.calls
+    assert "summary" not in browser.calls
+
+
+async def test_passive_topic_snapshot_validates_adapter_not_login_or_binding(rig):
+    coordinator, browser, _, _ = rig
+    assert not coordinator.status()["adapter_validated"]
+    await prepare(coordinator)
+    assert not coordinator.status()["adapter_validated"]
+    browser.marker_supported = False
+    await coordinator.command("diagnose")
+    await eventually(lambda: "snapshot" in browser.calls)
+    assert not coordinator.status()["adapter_validated"]
+    browser.marker_supported = True
+    await eventually(lambda: coordinator.status()["adapter_validated"])
+    await coordinator.command("stop")
+    assert coordinator.status()["adapter_validated"]
+    assert not any(isinstance(call, tuple) and call[0] == "topic" for call in browser.calls)
+    assert "topics" not in browser.calls
+    assert "scroll" not in browser.calls
+    assert "summary" not in browser.calls
+    assert "restart" not in browser.calls
+
+
+@pytest.mark.parametrize("invalid", ["identity", "topic", "visibility", "posts"])
+async def test_passive_preflight_requires_bound_visible_topic_contract(rig, invalid):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    if invalid == "identity":
+        browser.user = Identity(8, "other")
+    elif invalid == "topic":
+        browser.topic_id = None
+    elif invalid == "visibility":
+        browser.visibility = "hidden"
+    else:
+        browser.visible = ()
+    await eventually(lambda: "snapshot" in browser.calls)
+    await asyncio.sleep(0.02)
+    assert not coordinator.status()["adapter_validated"]
+
+
+async def test_passive_snapshots_do_not_overlap_manual_diagnostic_action(rig):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_diagnostic(action):
+        entered.set()
+        await release.wait()
+
+    browser.diagnostic_action = blocked_diagnostic
+    manual = asyncio.create_task(coordinator.command("diagnostic_refresh"))
+    try:
+        await asyncio.wait_for(entered.wait(), 0.5)
+        snapshots = browser.calls.count("snapshot")
+        await asyncio.sleep(0.3)
+        assert browser.calls.count("snapshot") == snapshots
+    finally:
+        release.set()
+        await manual
+
+
+@pytest.mark.parametrize("operation", ["open_topic", "scroll"])
+@pytest.mark.parametrize("exited", [False, True])
+async def test_non_snapshot_transport_failure_recovers_only_owned_process_exit(
+    rig, operation, exited
+):
+    coordinator, browser, store, _ = rig
+    original = getattr(browser, operation)
+    failed = False
+
+    async def fail_once(*args):
+        nonlocal failed
+        if not failed:
+            failed = True
+            browser.exited = exited
+            raise ReaderError("browser_disconnected")
+        return await original(*args)
+
+    setattr(browser, operation, fail_once)
+    await start(coordinator)
+    await eventually(lambda: "restart" in browser.calls or state(coordinator) == "needs_user")
+    if exited:
+        assert browser.calls.count("restart") == 1
+        assert store.run(coordinator.status()["run"]["id"])["restart_count"] == 1
+        await eventually(lambda: "scroll" in browser.calls)
+    else:
+        assert "restart" not in browser.calls
+        assert state(coordinator) == "needs_user"
+
+
+@pytest.mark.parametrize("operation", ["topics", "snapshot"])
+async def test_real_driver_delivery_cannot_cancel_coordinator_cleanup(rig, tmp_path, operation):
+    from linuxdo_reader.browser import BrowserDriver
+
+    coordinator, browser, store, clock = rig
+    driver = BrowserDriver(tmp_path / "profile")
+    browser.set_sink = driver.set_sink
+    await prepare(coordinator)
+
+    async def restricted_operation(*args):
+        await driver._deliver(
+            Evidence("restriction", clock.time(), reason="rate_limited", wait_seconds=60),
+            driver._generation,
+            driver._sink,
+        )
+        raise ReaderError("rate_limited")
+
+    setattr(browser, operation, restricted_operation)
+    try:
+        await coordinator.command("start")
+    except ReaderError as error:
+        assert error.code == "rate_limited"
+    await eventually(lambda: state(coordinator) == "cooldown")
+    assert store.restriction(clock.time()) is not None
+    assert "blank" in browser.calls
+    assert "scroll" not in browser.calls
+    assert driver._sink is not None
+
+
+async def test_diagnostic_stop_keeps_only_restriction_observation(rig):
+    coordinator, browser, store, clock = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    await coordinator.command("stop")
+    await browser.emit(Evidence("observed", clock.time(), 42, (99,)))
+    await browser.emit(browser.ack((99,)))
+    await browser.emit(
+        Evidence("restriction", clock.time(), reason="rate_limited", wait_seconds=60)
+    )
+    assert coordinator.status()["counts"] == {"observed": 0, "acknowledged": 0, "uncertain": 0}
+    assert store.restriction(clock.time()) is not None
+    assert state(coordinator) == "stopped"
+
+
+async def test_concurrent_close_extends_stop_cleanup_gate(rig):
+    coordinator, browser, _, _ = rig
+    await start(coordinator)
+    blank_entered = asyncio.Event()
+    close_entered = asyncio.Event()
+    release_blank = asyncio.Event()
+    release_close = asyncio.Event()
+
+    async def blocked_blank():
+        blank_entered.set()
+        await release_blank.wait()
+
+    async def blocked_close():
+        close_entered.set()
+        await release_close.wait()
+        browser.is_open = False
+
+    browser.blank = blocked_blank
+    browser.close = blocked_close
+    stopping = asyncio.create_task(coordinator.command("stop"))
+    await blank_entered.wait()
+    closing = asyncio.create_task(coordinator.command("close"))
+    try:
+        await asyncio.sleep(0)
+        release_blank.set()
+        await asyncio.wait_for(close_entered.wait(), 0.5)
+        with pytest.raises(ReaderError) as error:
+            await coordinator.command("start")
+        assert error.value.code == "busy"
+    finally:
+        release_blank.set()
+        release_close.set()
+        await asyncio.gather(stopping, closing)
+    assert state(coordinator) == "stopped"
+    assert not browser.is_open
