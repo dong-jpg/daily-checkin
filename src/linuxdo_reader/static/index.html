@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>LinuxDo Reader · 本地阅读工作台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至阅读工作台</a>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="连接与诊断">
+      <a class="brand" href="#main-content" aria-label="LinuxDo Reader 工作台">
+        <span class="brand-mark" aria-hidden="true">阅</span>
+        <span>LinuxDo Reader<small>LOCAL READING DESK</small></span>
+      </a>
+      <div class="connection-box">
+        <span class="eyebrow">本地连接</span>
+        <p class="connection-line"><span id="connection-state" class="badge caution">尚未连接</span></p>
+        <p id="adapter-state" class="adapter-status">适配器未验证</p>
+        <small>打开此页面不会启动浏览器，也不会自动继续阅读。</small>
+      </div>
+
+      <section id="session-controls" class="side-section" aria-labelledby="session-heading">
+        <h2 id="session-heading"><span class="step">01</span> 账号与浏览器</h2>
+        <dl class="compact-data">
+          <div><dt>绑定账号</dt><dd id="identity-name">未确认</dd></div>
+          <div><dt>账号 ID</dt><dd id="identity-id">--</dd></div>
+          <div><dt>专用浏览器</dt><dd id="browser-state">未确认</dd></div>
+        </dl>
+        <div class="button-stack">
+          <button type="button" data-action="login" disabled>打开专用浏览器 / 登录</button>
+          <button type="button" data-action="bind" disabled>确认并绑定当前账号</button>
+        </div>
+        <p class="helper">只使用独立配置目录；不会导入日常浏览器的账号或 Cookie。</p>
+      </section>
+
+      <section id="diagnostic-controls" class="side-section" aria-labelledby="diagnostic-heading">
+        <h2 id="diagnostic-heading"><span class="step">02</span> 诊断，不开始阅读</h2>
+        <div class="button-stack">
+          <button type="button" data-action="diagnose" disabled>运行被动诊断</button>
+          <button type="button" data-action="recheck" disabled>重新检查访问限制</button>
+        </div>
+        <details class="diagnostic-more">
+          <summary>浏览器诊断操作</summary>
+          <p class="helper">以下操作可能访问站点；不会清除冷却或绕过验证。</p>
+          <div class="button-stack">
+            <button type="button" data-action="diagnostic_refresh" disabled>刷新诊断页面</button>
+            <button type="button" data-action="diagnostic_new_tab" disabled>新建诊断标签页</button>
+            <button type="button" data-action="diagnostic_restart" disabled>重启专用浏览器</button>
+          </div>
+        </details>
+      </section>
+      <div class="sidebar-footer">
+        <button type="button" data-action="close" class="text-button" disabled>关闭专用浏览器</button>
+        <p>单账号 · 单任务 · 本地保存</p>
+      </div>
+    </aside>
+
+    <main id="main-content" tabindex="-1">
+      <header class="page-header">
+        <div><p class="eyebrow">LINUX.DO / READER</p><h1>有界阅读，<em>有据可查。</em></h1>
+          <p class="lede">让每一次观察与确认，都保持清楚的边界。</p></div>
+        <div class="header-meta"><span class="local-label">仅本机服务</span><span id="last-updated">尚未同步本地状态</span></div>
+      </header>
+
+      <noscript><p class="notice error">需要启用 JavaScript 才能查看本地状态和手动操作。当前没有启动任何阅读任务。</p></noscript>
+      <div class="notice-row">
+        <p id="notice" class="notice" role="status" aria-live="polite">正在连接本地服务。未启动浏览器或阅读任务。</p>
+        <button type="button" id="retry-local" class="compact-button">刷新本地状态</button>
+      </div>
+
+      <section class="run-card" aria-labelledby="run-heading">
+        <div class="section-title"><div><span class="eyebrow">当前任务</span><h2 id="run-heading">先确认，再开始。</h2></div>
+          <span id="run-state" class="badge">状态未确认</span></div>
+        <div class="run-grid">
+          <div class="run-primary"><span>距本次截止</span><strong id="time-remaining">--</strong><small>包含等待、休息与恢复时间</small></div>
+          <dl class="run-data">
+            <div><dt>本次活跃</dt><dd id="active-seconds">--</dd></div>
+            <div><dt>今日活跃</dt><dd id="active-today">--</dd></div>
+            <div><dt>截止时间</dt><dd id="run-deadline">--</dd></div>
+            <div><dt>自动重启次数</dt><dd id="restart-count">--</dd></div>
+          </dl>
+        </div>
+        <div class="run-foot"><p>任务 <span id="run-id">--</span> · <span id="run-mode">模式未确认</span></p>
+          <p id="run-reason">尚无已确认的任务原因</p></div>
+        <div class="restriction"><span class="restriction-dot" aria-hidden="true"></span><p id="restriction-state">访问限制：未确认</p></div>
+      </section>
+
+      <section class="evidence-section" aria-labelledby="evidence-heading">
+        <div class="section-title"><h2 id="evidence-heading">观察不等于计入</h2><span class="section-note">分层记录，不合并成“已读”</span></div>
+        <div class="evidence-grid">
+          <article class="metric-card"><span class="metric-kicker">01 / 页面观察</span><strong id="observed-count">--</strong><h3>DOM 可见记录</h3><p>记录页面中观察到的帖子，不代表服务端已接收。</p></article>
+          <article class="metric-card acknowledged"><span class="metric-kicker">02 / 响应确认</span><strong id="acknowledged-count">--</strong><h3>timing 成功响应</h3><p>记录对应响应证据，不保证计入账号的阅读统计。</p></article>
+          <article class="metric-card uncertain"><span class="metric-kicker">独立保留 / 待确认</span><strong id="uncertain-count">--</strong><h3>不确定记录</h3><p>没有足够确认依据；未知不会被显示为零或成功。</p></article>
+        </div>
+      </section>
+
+      <div class="content-grid">
+        <section id="reading-controls" class="panel" aria-labelledby="reading-heading">
+          <div class="section-title"><h2 id="reading-heading"><span class="step">03</span> 本次阅读边界</h2><span class="section-note">手动开始</span></div>
+          <form id="run-options">
+            <fieldset id="options-fields"><legend class="sr-only">有限阅读预算</legend>
+              <div class="form-grid">
+                <div class="field"><label for="run-minutes">本次时限 <span>分钟</span></label><input id="run-minutes" type="number" min="1" max="1440" step="1" value="20" required></div>
+                <div class="field"><label for="daily-minutes">每日活跃预算 <span>分钟</span></label><input id="daily-minutes" type="number" min="1" max="1440" step="1" value="60" required></div>
+                <div class="field"><label for="rest-after-minutes">连续活跃后休息 <span>分钟</span></label><input id="rest-after-minutes" type="number" min="1" max="1440" step="1" value="10" required></div>
+                <div class="field"><label for="rest-minutes">每次休息 <span>分钟</span></label><input id="rest-minutes" type="number" min="1" max="1440" step="1" value="5" required></div>
+                <div class="field"><label for="source">主题来源</label><select id="source"><option value="latest">最新主题</option><option value="unread">未读主题</option></select></div>
+                <div class="field"><label for="category-ids">分类 ID <span>可选</span></label><input id="category-ids" type="text" inputmode="numeric" maxlength="1700" placeholder="例如 4, 12" aria-describedby="category-help" autocomplete="off"></div>
+              </div>
+              <p id="category-help" class="helper">分类用英文逗号分隔；留空不筛选，最多 100 个正整数 ID。</p>
+            </fieldset>
+            <p class="budget-note">预算是您明确选择的上限，不是经证实的站点安全阈值。每日按 Asia/Shanghai 计时；本次截止后不会自动续跑。</p>
+            <div class="reading-actions"><button type="button" data-action="start" class="primary-button" disabled>确认边界并开始 <span aria-hidden="true">↗</span></button>
+              <button type="button" data-action="pause" disabled>暂停</button><button type="button" data-action="resume" disabled>继续</button><button type="button" data-action="stop" class="danger-button" disabled>结束本次</button></div>
+          </form>
+        </section>
+
+        <section class="panel summary-panel" aria-labelledby="summary-heading">
+          <span class="metric-kicker">03 / 账号汇总</span>
+          <h2 id="summary-heading">把变化留给时间核对</h2>
+          <p class="helper">以下为账号累计口径，不是本次任务成绩。上游可能缓存约 1 小时，短期不变不能据此判定失败。</p>
+          <dl class="summary-data">
+            <div><dt>累计阅读帖子</dt><dd id="summary-posts">--</dd></div>
+            <div><dt>累计进入主题</dt><dd id="summary-topics">--</dd></div>
+            <div><dt>累计阅读时长</dt><dd id="summary-time">--</dd></div>
+          </dl>
+          <div class="summary-change"><span>账号级变化</span><p id="account-delta">未确认</p><small>不能归因到具体帖子，也不保证由本次任务产生。</small></div>
+          <p class="summary-stamp">获取时间 <time id="summary-at">--</time></p>
+          <button type="button" data-action="refresh_summary" disabled>手动核对账号汇总</button>
+          <p class="helper">主动开始、结束或手动核对时获取；间隔至少 60 秒。被动诊断不获取汇总。</p>
+        </section>
+      </div>
+
+      <section class="panel event-panel" aria-labelledby="events-heading">
+        <div class="section-title"><div><span class="eyebrow">LOCAL EVIDENCE</span><h2 id="events-heading">诊断与证据记录</h2></div><a id="export-link" class="export-link" href="/api/export" download="linuxdo-reader-evidence.json">导出本地 JSON <span aria-hidden="true">↓</span></a></div>
+        <p class="helper">按记录时间展示，最多显示最近 100 条；完整内容请导出。页面刷新只读取本地服务，不触发站点请求。</p>
+        <ol id="events" class="event-list"><li class="empty-state">尚未获取本地记录。未知状态不会记作成功。</li></ol>
+      </section>
+      <footer class="page-footer"><span>有限运行 / 尊重限制 / 不伪造阅读</span><span>所有控制仍由本地服务校验</span></footer>
+    </main>
+  </div>
+</body>
+</html>
