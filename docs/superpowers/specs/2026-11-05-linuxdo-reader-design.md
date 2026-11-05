@@ -2,7 +2,7 @@
 
 Date: 2026-11-05 (Asia/Shanghai)
 
-Status: Written design approved by the user on 2026-11-05. Implementation is in progress; live-site validation has not started.
+Status: Written design approved by the user on 2026-11-05. Local implementation, offline verification, and independent code review are complete. Authenticated live-site validation has not started.
 
 ## 1. Approved direction and purpose
 

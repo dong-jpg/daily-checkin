@@ -2,6 +2,16 @@
 
 Date: 2026-11-05. This record distinguishes offline behavior from actual site compatibility.
 
+## Final Offline Result
+
+- Full suite: `414 passed in 46.21s` on Windows / Python 3.11, including five headless Edge localhost integration cases.
+- `python -m ruff check .`: all checks passed.
+- `node --check` passed for the dashboard script and DOM probe.
+- `uv lock --check --offline`: resolved the locked environment successfully.
+- Whole-branch independent review found four final issues; all were fixed with regression tests in `0feb5fc` and the scoped re-review found no remaining important finding. The project is ready for user-assisted diagnostics, not a live-site effectiveness claim.
+
+The final fixes prevent false stopped states on live-browser disconnect, persist received header-known restrictions across close/shutdown, stop diagnostic attribution on identity loss, and record deduplicated visible/unread/visibility evidence in passive diagnostics.
+
 ## Scope
 
 Implemented and exercised: local-only startup/status, protected explicit controls, exact evidence sets, privacy allowlists, durable restrictions, identity binding, finite reading coordination, rest/cancellation, passive diagnostic preflight, bounded process recovery, and a responsive Chinese dashboard.
@@ -19,9 +29,15 @@ During manual dashboard UI verification, the login control opened a fresh test-p
 - ASGI tests exercise exact Host/Origin and token controls, bad uploads, byte/time limits, read-only GET, and every HTML asset's actual URL.
 - Offline API integration covers login/bind/diagnostic preflight, separate evidence counts, reading, persistent cooldown, blocked restart attempts, export filtering, and application restart without browser launch.
 
+## Packaging
+
+The wheel and source archive build successfully with isolated setuptools. The source archive includes test helpers, localhost fixtures, the PowerShell launcher, Markdown documentation, and `uv.lock`; private runtime/scratch/profile files are excluded. A fresh temporary environment installed the wheel rather than the editable checkout. Imports resolved beneath that environment's site-packages, the console entrypoint returned help/local status, the packaged DOM probe and three UI assets were present, and all four loopback GET checks returned HTTP 200. Normal service shutdown completed with exit code zero, released its profile lock, and never created a browser profile.
+
+Archive inclusion has two automated regression tests. Extracted-source test collection was verified separately; this is not a claim that an independent full suite was run from every archive build. The final artifact snapshot is rebuilt after application and documentation changes.
+
 ## Visual Checks
 
-The real local dashboard loaded in the in-app browser after an asset-route regression was corrected. Desktop-width (approximately 1366 px) and narrow-width (390 px) layouts were inspected. Both showed content width no greater than viewport width. Desktop full-page and narrow viewport screenshots were inspected; narrow full-page capture was unavailable, so no claim of a captured full mobile page is made.
+The real local dashboard loaded in the in-app browser after an asset-route regression was corrected. Desktop-width (approximately 1366 px) and narrow-width (390 px) layouts were inspected. Both showed content width no greater than viewport width. Desktop full-page and narrow viewport screenshots were inspected; narrow full-page capture was unavailable, so no claim of a captured full mobile page is made. A separate localhost-only fake-driver UI verified login/bind controls, diagnostic preflight, ending diagnostics, the enabled Start control, and its finite-run confirmation. The fake-reader start/stop lifecycle is covered by the API integration test rather than claimed from an interrupted manual click.
 
 Initial unknown identity/statistics remain clearly unknown. The local connection status is explicit. The final executable path and browser-profile handling are independent from `daily-checkin`.
 

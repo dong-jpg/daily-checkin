@@ -1,6 +1,6 @@
 # LinuxDo Reader Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Deliver a runnable Windows-local diagnostic and finite reading assistant with evidence-aware checkpoints and bounded, restriction-preserving recovery.
 
@@ -142,7 +142,7 @@ default_data_dir() -> Path
 
 Run dictionaries have `id`, `mode`, `state`, `reason`, `started_at`, `deadline`, `active_seconds`, `restart_count`, and serialized `options`. Initial state is `diagnosing` or `reading`; store calls alone never launch anything. `update_run` accepts only `state`, `reason`, and `active_seconds`. Queue records carry `topic_id`, `category_id`, `posts_count`, `next_post`, `state`.
 
-- [ ] Write regression tests, including exact acknowledged sets, mismatch rejection, interrupted runs, and a persisted restart allowance:
+- [x] Write regression tests, including exact acknowledged sets, mismatch rejection, interrupted runs, and a persisted restart allowance:
 
 ```python
 def test_acknowledgements_preserve_gaps(tmp_path):
@@ -158,11 +158,11 @@ def test_acknowledgements_preserve_gaps(tmp_path):
     assert Store(tmp_path / "reader.sqlite3").consume_restart(run["id"]) is False
 ```
 
-- [ ] Run `.venv\Scripts\python -m pytest tests/test_models.py tests/test_storage.py tests/test_locking.py -q` and record the expected missing-implementation failure.
-- [ ] Implement the public records and storage with SQLite transactions and a thread lock. Scope post uniqueness by origin/user/run/topic/post. Persist a wall-clock high-water mark; backwards time must block restriction clearance and must not reset daily usage. Store an indefinite restriction when the server supplies no wait. Explicit clearance refuses a not-yet-expired wait or clock rollback; unknown-wait clearance records explicit user intent, not proof of acceptance.
-- [ ] Enforce a 14-day/10,000-event retention cap and allowlisted export fields; never accept arbitrary event dictionaries. Reject unknown run-update keys. Account changes do not remove restrictions. Use `msvcrt` on Windows and `fcntl` on POSIX for a held descriptor lock; never delete a lock file while another process could use its inode.
-- [ ] Add package dependencies and `linuxdo-reader = linuxdo_reader.cli:main`, pytest `asyncio_mode=auto`, local source path, and Ruff E/F checks. Ignore virtualenv, caches, `.superpowers`, build outputs and runtime secrets/databases.
-- [ ] Run focused tests and Ruff; self-review and commit only task files with `feat: add durable reader state and scoped profile lock`.
+- [x] Run `.venv\Scripts\python -m pytest tests/test_models.py tests/test_storage.py tests/test_locking.py -q` and record the expected missing-implementation failure.
+- [x] Implement the public records and storage with SQLite transactions and a thread lock. Scope post uniqueness by origin/user/run/topic/post. Persist a wall-clock high-water mark; backwards time must block restriction clearance and must not reset daily usage. Store an indefinite restriction when the server supplies no wait. Explicit clearance refuses a not-yet-expired wait or clock rollback; unknown-wait clearance records explicit user intent, not proof of acceptance.
+- [x] Enforce a 14-day/10,000-event retention cap and allowlisted export fields; never accept arbitrary event dictionaries. Reject unknown run-update keys. Account changes do not remove restrictions. Use `msvcrt` on Windows and `fcntl` on POSIX for a held descriptor lock; never delete a lock file while another process could use its inode.
+- [x] Add package dependencies and `linuxdo-reader = linuxdo_reader.cli:main`, pytest `asyncio_mode=auto`, local source path, and Ruff E/F checks. Ignore virtualenv, caches, `.superpowers`, build outputs and runtime secrets/databases.
+- [x] Run focused tests and Ruff; self-review and commit only task files with `feat: add durable reader state and scoped profile lock`.
 
 ### Task 2: Conservative Discourse Parsing and Passive Evidence
 
@@ -182,7 +182,7 @@ classify_response(url: str, status: int, headers: dict, body: str,
                   duration_ms: float | None = None) -> Evidence | None
 ```
 
-- [ ] Write full fixture-shaped tests for session identity, topic lists, topic stream gaps, summary validation, query leakage, hostile origins, duplicates, and an unexpected 200 HTML response:
+- [x] Write full fixture-shaped tests for session identity, topic lists, topic stream gaps, summary validation, query leakage, hostile origins, duplicates, and an unexpected 200 HTML response:
 
 ```python
 def test_html_success_is_not_read_acknowledgement():
@@ -193,11 +193,11 @@ def test_html_success_is_not_read_acknowledgement():
     assert event.post_numbers == ()
 ```
 
-- [ ] Run `.venv\Scripts\python -m pytest tests/test_adapter.py tests/test_evidence.py -q`, recording the missing implementation failure.
-- [ ] Parse only exact same-origin HTTPS endpoints without credentials, unexpected ports, or fragments. Timing form fields are `topic_id`, `topic_time`, `timings[<positive post number>]`; reject invalid/duplicate topic IDs, non-finite/negative timing values and excessive body/key counts. No request-generation function is permitted.
-- [ ] Acknowledgement requires a recognized timing request plus the verified upstream success contract: HTTP 200 with an empty body (`render body: nil`), no redirect, and no contradictory challenge/content metadata. Do not require a JSON success object; a nonempty HTML/JSON body is uncertain until a separate contract is verified. Success means only that the request completed, never a credited count. 401/403/challenge/429/read-only/5xx get distinct bounded reasons. Validate `Retry-After` seconds/date and `extras.wait_seconds`, choosing the longest valid wait. An unknown response is uncertain, not a silent success.
-- [ ] Topic stream completeness requires the returned stream ID set and loaded post IDs to agree; use actual post-number sets, never `range(highest_post_number)`. Preserve deleted/filter gaps conservatively. Parse summary only with an explicit matching bound identity supplied by caller and positive finite supported metrics. Summary delta requires same origin, user, metric window, nondecreasing timestamps/values; return account deltas without per-run attribution.
-- [ ] Run focused tests and Ruff; commit `feat: parse conservative Discourse reading evidence`.
+- [x] Run `.venv\Scripts\python -m pytest tests/test_adapter.py tests/test_evidence.py -q`, recording the missing implementation failure.
+- [x] Parse only exact same-origin HTTPS endpoints without credentials, unexpected ports, or fragments. Timing form fields are `topic_id`, `topic_time`, `timings[<positive post number>]`; reject invalid/duplicate topic IDs, non-finite/negative timing values and excessive body/key counts. No request-generation function is permitted.
+- [x] Acknowledgement requires a recognized timing request plus the verified upstream success contract: HTTP 200 with an empty body (`render body: nil`), no redirect, and no contradictory challenge/content metadata. Do not require a JSON success object; a nonempty HTML/JSON body is uncertain until a separate contract is verified. Success means only that the request completed, never a credited count. 401/403/challenge/429/read-only/5xx get distinct bounded reasons. Validate `Retry-After` seconds/date and `extras.wait_seconds`, choosing the longest valid wait. An unknown response is uncertain, not a silent success.
+- [x] Topic stream completeness requires the returned stream ID set and loaded post IDs to agree; use actual post-number sets, never `range(highest_post_number)`. Preserve deleted/filter gaps conservatively. Parse summary only with an explicit matching bound identity supplied by caller and positive finite supported metrics. Summary delta requires same origin, user, metric window, nondecreasing timestamps/values; return account deltas without per-run attribution.
+- [x] Run focused tests and Ruff; commit `feat: parse conservative Discourse reading evidence`.
 
 ### Task 3: Owned Browser and Local Fixture Integration
 
@@ -223,14 +223,14 @@ async BrowserDriver.restart() -> None
 async BrowserDriver.diagnostic_action(action: str) -> None  # refresh/new_tab/restart
 ```
 
-- [ ] Write ownership, lazy-start, URL allowlist, empty/mutated DOM, unsupported marker, redacted callback, and process-status tests before implementation. Check `process_exited()` is false for a mere disconnected transport and deliberate close.
-- [ ] Run `.venv\Scripts\python -m pytest tests/test_browser.py -q` and record RED.
-- [ ] Launch only an application-owned process with a dedicated profile and loopback ephemeral debugging port, then connect Playwright over CDP. Prefer installed Edge or explicitly selected Chrome. Retain the actual `Popen` handle so OS exit is positively observed. Do not attach to an existing profile/browser or read default-profile secrets. Detect stale/orphan profile endpoints and report manual cleanup instead of attaching. No stealth switches. The requested login/reader browser is visible; helper subprocesses must not create console windows.
-- [ ] Use supported same-origin read-only requests for explicit identity/list/summary actions. Capture timing request metadata and response classification passively without persisting body/headers. Handle each outstanding async callback and shutdown cleanly; pending callbacks have bounds and do not propagate arbitrary exception messages. Browser navigation is numeric topic-path construction, not arbitrary user URLs.
-- [ ] Load `page_probe.js` only for read-only DOM observations: viewport intersections, numeric topic/post attributes, marker capability, end-of-stream indicators, visible state and preloaded current user. Use `.post-stream > .topic-post[data-post-number]` and its direct `article.onscreen-post[data-topic-id]`, with nested `.topic-meta-data .post-infos .read-state` (`.read` means client model read). Ignore cloaked placeholders and nested reply indicators. Upstream `script#data-preloaded[type="application/json"]` contains an outer JSON object with string-encoded `currentUser`; parse twice without consuming application preload state. Treat preload identity as document-boot identity, not a fresh session verification. Never mutate website models/visibility/markers. If identity or complete-stream metadata cannot be established, report uncertainty rather than guessing.
-- [ ] Expose one finite viewport-sized scroll step with no synthetic interaction intended to defeat tracking. `blank()` removes the managed website document within five seconds or reports failure. Close only the owned browser and retain uncertainty on connection loss.
-- [ ] Run a headless local fixture smoke test using an explicitly injected local test origin and temporary profile (production CLI cannot change the origin). Assert the fixture's ordinary timing response becomes evidence and HTML/403 do not. If installed browser cannot run this check, document the exact blocker rather than claim it passed.
-- [ ] Run focused tests and commit `feat: own a dedicated browser and observe reading traffic`.
+- [x] Write ownership, lazy-start, URL allowlist, empty/mutated DOM, unsupported marker, redacted callback, and process-status tests before implementation. Check `process_exited()` is false for a mere disconnected transport and deliberate close.
+- [x] Run `.venv\Scripts\python -m pytest tests/test_browser.py -q` and record RED.
+- [x] Launch only an application-owned process with a dedicated profile and loopback ephemeral debugging port, then connect Playwright over CDP. Prefer installed Edge or explicitly selected Chrome. Retain the actual `Popen` handle so OS exit is positively observed. Do not attach to an existing profile/browser or read default-profile secrets. Detect stale/orphan profile endpoints and report manual cleanup instead of attaching. No stealth switches. The requested login/reader browser is visible; helper subprocesses must not create console windows.
+- [x] Use supported same-origin read-only requests for explicit identity/list/summary actions. Capture timing request metadata and response classification passively without persisting body/headers. Handle each outstanding async callback and shutdown cleanly; pending callbacks have bounds and do not propagate arbitrary exception messages. Browser navigation is numeric topic-path construction, not arbitrary user URLs.
+- [x] Load `page_probe.js` only for read-only DOM observations: viewport intersections, numeric topic/post attributes, marker capability, end-of-stream indicators, visible state and preloaded current user. Use `.post-stream > .topic-post[data-post-number]` and its direct `article.onscreen-post[data-topic-id]`, with nested `.topic-meta-data .post-infos .read-state` (`.read` means client model read). Ignore cloaked placeholders and nested reply indicators. Upstream `script#data-preloaded[type="application/json"]` contains an outer JSON object with string-encoded `currentUser`; parse twice without consuming application preload state. Treat preload identity as document-boot identity, not a fresh session verification. Never mutate website models/visibility/markers. If identity or complete-stream metadata cannot be established, report uncertainty rather than guessing.
+- [x] Expose one finite viewport-sized scroll step with no synthetic interaction intended to defeat tracking. `blank()` removes the managed website document within five seconds or reports failure. Close only the owned browser and retain uncertainty on connection loss.
+- [x] Run a headless local fixture smoke test using an explicitly injected local test origin and temporary profile (production CLI cannot change the origin). Assert the fixture's ordinary timing response becomes evidence and HTML/403 do not. If installed browser cannot run this check, document the exact blocker rather than claim it passed.
+- [x] Run focused tests and commit `feat: own a dedicated browser and observe reading traffic`.
 
 ### Task 4: Coordinator, Finite Reading, and Recovery
 
@@ -250,7 +250,7 @@ Commands: `login`, `bind`, `diagnose`, `start`, `pause`, `resume`, `stop`, `clos
 
 Status includes `identity`, `run`, `restriction`, `counts` (`observed`, `acknowledged`, `uncertain`), `summary`, `account_delta`, `browser_open`, `adapter_validated` (false until actual contract checks), `active_today`, `events` (bounded last 50 exported events). Additive fields are allowed. Unknown values remain null.
 
-- [ ] Add asynchronous tests with controllable clocks and a fake boundary driver. Test cancellation during dwell/rest/open, deadline preservation, exact sets, successful responses without account increments, 429 gate on every launch/navigation, and a restart attempt that is durably consumed before launch:
+- [x] Add asynchronous tests with controllable clocks and a fake boundary driver. Test cancellation during dwell/rest/open, deadline preservation, exact sets, successful responses without account increments, 429 gate on every launch/navigation, and a restart attempt that is durably consumed before launch:
 
 ```python
 async def test_dashboard_status_does_not_open_browser(tmp_path):
@@ -261,13 +261,13 @@ async def test_dashboard_status_does_not_open_browser(tmp_path):
     await coordinator.shutdown()
 ```
 
-- [ ] Run `.venv\Scripts\python -m pytest tests/test_coordinator.py -q` and record RED.
-- [ ] Implement a single coordinator lock for commands, a cancellable worker generation and a separately protected stop path that cannot wait behind an unbounded start. All potentially blocking browser operations have finite timeouts. Every browser action rechecks run generation, deadline, restriction, identity/capability where applicable, and budget. Application startup marks persisted in-progress runs interrupted without launching.
-- [ ] Read a bounded queue (at most 100 entries), persist it, observe then scroll after dwell, and settle at bottom for at most 30 seconds. Use exact observed/acknowledged sets and unread observations. Previously read content without new credit is not a failure. Unresolved new unread observations time out to uncertain/pause; do not spin forever or infer completion from missing markers. Keep per-topic checkpoints partial unless all evidence needed for local completion is available.
-- [ ] Measure active time with monotonic time and durably charge it while reading, not rest/diagnostics. Include all waiting/recovery in run elapsed deadline. Pause/stop/rest detach the active website document via `blank`; stop failure reports needs-manual-close and never recovery. Rest never triggers a watchdog.
-- [ ] Identity loss, 403/challenge, 429, network/5xx and unsupported adapter states halt automated reading. Persist restrictions before cleanup. Only a confirmed owned-process exit can use one pre-consumed restart, with same profile, remaining deadline, and identity checks. A new app process does not resume automatically. Callback generation fencing prevents obsolete acknowledgements from corrupting a newer run.
-- [ ] Summary calls respect the 60-second shared interval and restriction gate; never query on GET/status or passive diagnosis. Upstream caches summary JSON for one hour; missing immediate growth does not imply failure. Do not let final-summary failures turn an otherwise cancelled run into new automation. Manual diagnostic controls are gated, require no active reading task, and never resume reading implicitly.
-- [ ] Run focused tests and commit `feat: coordinate bounded reading and interruption-safe recovery`.
+- [x] Run `.venv\Scripts\python -m pytest tests/test_coordinator.py -q` and record RED.
+- [x] Implement a single coordinator lock for commands, a cancellable worker generation and a separately protected stop path that cannot wait behind an unbounded start. All potentially blocking browser operations have finite timeouts. Every browser action rechecks run generation, deadline, restriction, identity/capability where applicable, and budget. Application startup marks persisted in-progress runs interrupted without launching.
+- [x] Read a bounded queue (at most 100 entries), persist it, observe then scroll after dwell, and settle at bottom for at most 30 seconds. Use exact observed/acknowledged sets and unread observations. Previously read content without new credit is not a failure. Unresolved new unread observations time out to uncertain/pause; do not spin forever or infer completion from missing markers. Keep per-topic checkpoints partial unless all evidence needed for local completion is available.
+- [x] Measure active time with monotonic time and durably charge it while reading, not rest/diagnostics. Include all waiting/recovery in run elapsed deadline. Pause/stop/rest detach the active website document via `blank`; stop failure reports needs-manual-close and never recovery. Rest never triggers a watchdog.
+- [x] Identity loss, 403/challenge, 429, network/5xx and unsupported adapter states halt automated reading. Persist restrictions before cleanup. Only a confirmed owned-process exit can use one pre-consumed restart, with same profile, remaining deadline, and identity checks. A new app process does not resume automatically. Callback generation fencing prevents obsolete acknowledgements from corrupting a newer run.
+- [x] Summary calls respect the 60-second shared interval and restriction gate; never query on GET/status or passive diagnosis. Upstream caches summary JSON for one hour; missing immediate growth does not imply failure. Do not let final-summary failures turn an otherwise cancelled run into new automation. Manual diagnostic controls are gated, require no active reading task, and never resume reading implicitly.
+- [x] Run focused tests and commit `feat: coordinate bounded reading and interruption-safe recovery`.
 
 ### Task 5: Protected Local Interface and Chinese Dashboard
 
@@ -275,7 +275,7 @@ async def test_dashboard_status_does_not_open_browser(tmp_path):
 
 **Consumes:** Coordinator public contract. **Produces:** `create_app(coordinator, *, host="127.0.0.1", port=8771) -> FastAPI`, CLI `main(argv=None) -> int` with `serve` and `status`, optional `--data-dir`, `--port`, `--browser {msedge,chrome}`. Runtime/profile lock is held for server lifespan, and released after browser/coordinator cleanup. Missing browser is a user-action error, not a startup failure.
 
-- [ ] Write ASGI tests first for read-only GET, authenticated same-origin POST, hostile Host/Origin, missing token, JSON/action validation and safe error output:
+- [x] Write ASGI tests first for read-only GET, authenticated same-origin POST, hostile Host/Origin, missing token, JSON/action validation and safe error output:
 
 ```python
 def test_status_is_local_only(client, fake_coordinator):
@@ -285,19 +285,19 @@ def test_status_is_local_only(client, fake_coordinator):
     assert client.post("/api/control", json={"action": "login"}).status_code == 403
 ```
 
-- [ ] Run `.venv\Scripts\python -m pytest tests/test_web.py tests/test_cli.py tests/test_assets.py -q` and record RED.
-- [ ] Serve static assets and GET `/api/status`, `/api/bootstrap` (random process-scoped token), `/api/export` (redacted local evidence JSON). POST `/api/control` requires exact allowed Host/Origin, `application/json`, and constant-time `X-Reader-Token` verification. Reject cross-origin and unexpected `Sec-Fetch-Site`. No CORS permission, remote binding, arbitrary paths, credential/exception leakage, or request bodies in logs.
-- [ ] Build a warm neutral/ink-and-teal dashboard with purposeful serif Chinese headings and a quiet grid backdrop, not a generic purple admin template. No remote fonts/assets or icon library. Show an obvious offline/unvalidated badge, separated evidence metrics, bounded controls/settings, run/deadline/rest state, and timestamped diagnostic entries. Use textContent for server strings, keyboard-accessible buttons, visible focus, responsive layout, restrained reveal animation and reduced-motion support. Confirmation precedes starting reading or reopening/restarting a browser. No action on page load except local status/bootstrap fetches. Explicit diagnostic controls stay separate from reading.
-- [ ] Implement CLI serve with loopback binding, port conflict message and no automatic browser/window launch; CLI status reads local state only. Foreground PowerShell launcher resolves its own project directory and calls the project virtualenv; no scheduled task or background daemon installation.
-- [ ] Run focused tests, JavaScript syntax check with `node --check`, and commit `feat: add protected local dashboard and Windows entrypoints`.
+- [x] Run `.venv\Scripts\python -m pytest tests/test_web.py tests/test_cli.py tests/test_assets.py -q` and record RED.
+- [x] Serve static assets and GET `/api/status`, `/api/bootstrap` (random process-scoped token), `/api/export` (redacted local evidence JSON). POST `/api/control` requires exact allowed Host/Origin, `application/json`, and constant-time `X-Reader-Token` verification. Reject cross-origin and unexpected `Sec-Fetch-Site`. No CORS permission, remote binding, arbitrary paths, credential/exception leakage, or request bodies in logs.
+- [x] Build a warm neutral/ink-and-teal dashboard with purposeful serif Chinese headings and a quiet grid backdrop, not a generic purple admin template. No remote fonts/assets or icon library. Show an obvious offline/unvalidated badge, separated evidence metrics, bounded controls/settings, run/deadline/rest state, and timestamped diagnostic entries. Use textContent for server strings, keyboard-accessible buttons, visible focus, responsive layout, restrained reveal animation and reduced-motion support. Confirmation precedes starting reading or reopening/restarting a browser. No action on page load except local status/bootstrap fetches. Explicit diagnostic controls stay separate from reading.
+- [x] Implement CLI serve with loopback binding, port conflict message and no automatic browser/window launch; CLI status reads local state only. Foreground PowerShell launcher resolves its own project directory and calls the project virtualenv; no scheduled task or background daemon installation.
+- [x] Run focused tests, JavaScript syntax check with `node --check`, and commit `feat: add protected local dashboard and Windows entrypoints`.
 
 ### Task 6: End-to-End Offline Verification and Delivery
 
 **Files:** create `README.md`, `tests/test_end_to_end.py`, `docs/validation.md`; modify packaging and any task file only for verified integration defects with regression tests.
 
-- [ ] Write an offline end-to-end test that drives API commands through the real coordinator/store and fake browser: bind, diagnostic event, stop, reading, 429, restart application, verify no browser launch and preserved cooldown. Assert exported diagnostic fixture secrets never appear.
-- [ ] Run the new test RED, implement only the needed integration corrections, then run it GREEN.
-- [ ] Document installation in the local virtualenv, launch command, manual login/diagnosis procedure, evidence meanings, backup/privacy boundaries, and the absence of live-site verification. Label browser compatibility/150-reply recovery as not yet verified, not fixed.
-- [ ] Run the full test suite, Ruff, JS syntax, build a wheel/sdist, install wheel into a temporary verification environment and confirm packaged static/probe assets and `--help`. Run a local UI smoke at desktop/mobile sizes when browser tools permit; no live website navigation.
-- [ ] Generate a whole-branch review package, request independent review, resolve Important/Critical findings with regression tests, re-review, then rerun affected and full checks.
-- [ ] Update this checklist and the progress ledger with exact results and residual real-site acceptance boundaries. Commit delivery documentation and verified integration changes; no push or pull request is requested.
+- [x] Write an offline end-to-end test that drives API commands through the real coordinator/store and fake browser: bind, diagnostic event, stop, reading, 429, restart application, verify no browser launch and preserved cooldown. Assert exported diagnostic fixture secrets never appear.
+- [x] Run the new test RED, implement only the needed integration corrections, then run it GREEN.
+- [x] Document installation in the local virtualenv, launch command, manual login/diagnosis procedure, evidence meanings, backup/privacy boundaries, and the absence of live-site verification. Label browser compatibility/150-reply recovery as not yet verified, not fixed.
+- [x] Run the full test suite, Ruff, JS syntax, build a wheel/sdist, install wheel into a temporary verification environment and confirm packaged static/probe assets and `--help`. Run a local UI smoke at desktop/mobile sizes when browser tools permit; no live website navigation.
+- [x] Generate a whole-branch review package, request independent review, resolve Important/Critical findings with regression tests, re-review, then rerun affected and full checks.
+- [x] Update this checklist and the progress ledger with exact results and residual real-site acceptance boundaries. Commit delivery documentation and verified integration changes; no push or pull request is requested.
