@@ -465,7 +465,7 @@ class Coordinator:
                 if row["topic_id"] == self._current_topic
             )
             await self._navigate_topic(generation, checkpoint)
-        self._account_at = self.monotonic()
+        self._account_at = self.monotonic() if reopen else None
         self._set_state(previous_state)
         return True
 
@@ -498,7 +498,7 @@ class Coordinator:
                     for key in set(records["uncertain"]) - set(records["acknowledged"])
                 }
                 await self._navigate_topic(generation, topic)
-                self._account_at = self.monotonic()
+                self._account()
                 self._set_state("reading")
                 settled_at = None
                 while True:
@@ -625,6 +625,7 @@ class Coordinator:
         await self._halt("reading_uncertain", "uncertain")
 
     async def _recover(self, generation, topic):
+        self._account()
         self._eligible(generation)
         if not self.browser.process_exited():
             await self._halt("browser_disconnected", "needs_user")
@@ -633,6 +634,7 @@ class Coordinator:
             await self._halt("recovery_exhausted", "needs_user")
             return False
         self._checkpoint()
+        self._account_at = None
         self._set_state("recovering")
         try:
             await self._call(

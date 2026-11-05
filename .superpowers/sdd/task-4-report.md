@@ -36,3 +36,11 @@ TDD evidence:
 Final verification: `.venv\Scripts\python -m pytest tests/test_coordinator.py tests/test_end_to_end.py tests/test_web.py tests/test_cli.py -q` -> 96 passed in 12.58s (68 coordinator cases). Scoped Ruff and `git diff --check` passed. Tests use temporary SQLite stores, fake browser operations and actual driver delivery/sink methods without a real browser account or network.
 
 Files changed in this remediation: `src/linuxdo_reader/coordinator.py`, `tests/test_coordinator.py`, this report. `tests/fakes.py` did not need changes. Browser-driver late-response provenance hardening is owned by the browser agent; root owns web/UI integration and final independent review. User-assisted site validation remains outstanding, and no claim is made that real Linux.do counting or the approximately 150-reply symptom is fixed.
+
+## Active-Accounting Follow-Up
+
+Re-review identified an inter-topic accounting gap: successful identity/navigation replaced the existing active-time anchor without charging that interval. Added four regressions for identity/open delays crossing rest or daily budgets across two short completed topics. Each failed RED with active seconds near zero. A related anchor audit found the same lost pre-recovery interval; its regression failed RED with approximately zero instead of four active seconds before a deliberately slow restart.
+
+The narrow correction charges the existing interval after inter-topic navigation, and before recovery eligibility/state transition. First topic opening, detached rest reopening, and the restart itself remain excluded: a rest ending before a new topic leaves its anchor unset until that topic opens. No command, Store, or browser contracts changed. Added passing boundary checks for initial opening and post-rest opening exclusions.
+
+Verification: `.venv\Scripts\python -m pytest tests/test_coordinator.py tests/test_end_to_end.py -q` -> 76 passed in 10.64s (75 coordinator cases). Scoped Ruff and `git diff --check` passed. All clock jumps and browser operations remain offline fakes.

@@ -696,3 +696,99 @@ async def test_concurrent_close_extends_stop_cleanup_gate(rig):
         await asyncio.gather(stopping, closing)
     assert state(coordinator) == "stopped"
     assert not browser.is_open
+
+
+@pytest.mark.parametrize("operation", ["identity", "open_topic"])
+@pytest.mark.parametrize("budget", ["rest", "daily"])
+async def test_intertopic_navigation_time_counts_before_next_read(rig, operation, budget):
+    coordinator, browser, _, clock = rig
+    browser.topic_list = [Topic(42, 1, 1), Topic(43, 1, 1)]
+    browser.bottom = browser.complete = True
+    original = getattr(browser, operation)
+
+    async def delayed_transition(*args):
+        opened = [call for call in browser.calls if isinstance(call, tuple) and call[0] == "topic"]
+        if len(opened) == 1:
+            clock.advance(6)
+        return await original(*args)
+
+    setattr(browser, operation, delayed_transition)
+    await start(
+        coordinator,
+        rest_after_seconds=5 if budget == "rest" else 600,
+        rest_seconds=60,
+        daily_budget_seconds=5 if budget == "daily" else 3600,
+    )
+    await eventually(lambda: state(coordinator) in {"resting", "completed"})
+    assert coordinator.status()["run"]["active_seconds"] >= 6
+    assert coordinator.status()["active_today"] >= 6
+    assert browser.calls.count("snapshot") == 1
+    if budget == "rest":
+        assert state(coordinator) == "resting"
+    else:
+        assert coordinator.status()["run"]["reason"] == "daily_budget"
+
+
+async def test_initial_topic_open_does_not_charge_active_time(rig):
+    coordinator, browser, _, clock = rig
+    original = browser.open_topic
+
+    async def delayed_open(*args):
+        clock.advance(6)
+        await original(*args)
+
+    browser.open_topic = delayed_open
+    browser.bottom = browser.complete = True
+    await start(coordinator, daily_budget_seconds=5)
+    await eventually(lambda: state(coordinator) == "completed")
+    assert coordinator.status()["run"]["reason"] == "queue_empty"
+    assert coordinator.status()["run"]["active_seconds"] < 1
+
+
+async def test_next_topic_open_after_rest_does_not_charge_detached_time(rig):
+    coordinator, browser, _, clock = rig
+    browser.topic_list = [Topic(42, 1, 1), Topic(43, 1, 1)]
+    browser.bottom = browser.complete = True
+    browser.snapshot_clock_advance = 2
+    original = browser.open_topic
+
+    async def delayed_reopen(topic_id, post_number=1):
+        if topic_id == 43:
+            clock.advance(6)
+        await original(topic_id, post_number)
+
+    browser.open_topic = delayed_reopen
+    await start(coordinator, rest_after_seconds=1, rest_seconds=10)
+    await eventually(lambda: state(coordinator) == "resting")
+    browser.snapshot_clock_advance = 0
+    clock.advance(11)
+    await eventually(lambda: state(coordinator) == "completed")
+    assert coordinator.status()["run"]["reason"] == "queue_empty"
+    assert 2 <= coordinator.status()["run"]["active_seconds"] < 3
+
+
+async def test_recovery_charges_prior_active_interval_but_not_restart(rig):
+    coordinator, browser, _, clock = rig
+    snapshot = browser.snapshot
+    restart = browser.restart
+    failed = False
+
+    async def delayed_failure():
+        nonlocal failed
+        if not failed:
+            failed = True
+            clock.advance(4)
+            browser.exited = True
+        return await snapshot()
+
+    async def delayed_restart():
+        clock.advance(60)
+        await restart()
+
+    browser.snapshot = delayed_failure
+    browser.restart = delayed_restart
+    browser.bottom = browser.complete = True
+    await start(coordinator)
+    await eventually(lambda: state(coordinator) == "completed")
+    assert browser.calls.count("restart") == 1
+    assert 4 <= coordinator.status()["run"]["active_seconds"] < 5
