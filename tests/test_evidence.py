@@ -118,7 +118,12 @@ def test_ambiguous_responses_never_acknowledge_posts(body, headers, status, timi
         (429, "", {}, "rate_limited"),
         (503, "", {}, "server_error"),
         (200, "", {"CF-Mitigated": "challenge"}, "challenge"),
-        (403, "<html><title>Just a moment...</title></html>", {}, "challenge"),
+        (
+            403,
+            "<html><head><title>Just a moment...</title></head></html>",
+            {"content-type": "text/html"},
+            "challenge",
+        ),
         (503, '{"error_type":"read_only"}', {}, "read_only"),
     ],
 )
@@ -244,3 +249,90 @@ def test_invalid_response_metadata_fails_with_bounded_reason(status, now):
     with pytest.raises(ReaderError) as exc:
         classify_response(URL, status, {}, "", now, (42, (1,)))
     assert exc.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["cf-chl-", "/cdn-cgi/challenge-platform/", "cf-browser-verification", "<title>just a moment"],
+)
+@pytest.mark.parametrize("content_type", ["application/json", "text/html"])
+def test_user_post_json_cannot_be_mistaken_for_challenge_document(marker, content_type):
+    body = json.dumps({"id": 42, "post_stream": {"posts": [{"cooked": marker}]}})
+    assert (
+        classify_response(
+            "https://linux.do/t/42.json", 200, {"content-type": content_type}, body, 1000
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "body,content_type",
+    [
+        ("cf-chl-", "text/html"),
+        ("<html><body><p>Discuss cf-chl- here.</p></body></html>", "text/html"),
+        ("<html><head><title>Just a moment...</title></head></html>", "application/json"),
+    ],
+)
+def test_unstructured_or_mistyped_marker_body_is_not_a_challenge(body, content_type):
+    event = classify_response(URL, 200, {"content-type": content_type}, body, 1000, (42, (1,)))
+    assert event.kind == "uncertain"
+    assert event.reason == "response_unsupported"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>",
+        '<html><head><script src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1">'
+        "</script></head><body></body></html>",
+    ],
+)
+def test_structural_html_challenge_document_is_still_a_restriction(body):
+    event = classify_response(
+        "https://linux.do/t/42.json", 200, {"content-type": "text/html; charset=utf-8"}, body, 1000
+    )
+    assert event.kind == "restriction"
+    assert event.reason == "challenge"
+
+
+@pytest.mark.parametrize("body", [None, b"", {}, "x" * 65537])
+@pytest.mark.parametrize("path,status", [("/session/current.json", 404), ("/t/42.json", 200)])
+def test_unavailable_body_is_uncertain_not_empty_auth_or_ignored_success(body, path, status):
+    event = classify_response("https://linux.do" + path, status, {}, body, 1000)
+    assert event.kind == "uncertain"
+    assert event.reason == "response_unsupported"
+    assert event.post_numbers == ()
+
+
+def test_oversized_challenge_document_without_header_is_uncertain_not_ignored():
+    body = "<html><head><title>Just a moment...</title></head>" + "x" * 65537 + "</html>"
+    event = classify_response(
+        "https://linux.do/t/42.json", 200, {"content-type": "text/html"}, body, 1000
+    )
+    assert event.kind == "uncertain"
+    assert event.reason == "response_unsupported"
+
+
+@pytest.mark.parametrize(
+    "status,headers,reason",
+    [
+        (401, {}, "needs_login"),
+        (403, {}, "forbidden"),
+        (429, {}, "rate_limited"),
+        (503, {}, "server_error"),
+        (200, {"cf-mitigated": "challenge"}, "challenge"),
+        (200, {"discourse-readonly": "true"}, "read_only"),
+    ],
+)
+def test_status_or_header_restrictions_survive_unavailable_body(status, headers, reason):
+    event = classify_response(
+        "https://linux.do/session/current.json",
+        status,
+        {**headers, "retry-after": "30"},
+        None,
+        1000,
+    )
+    assert event.kind == "restriction"
+    assert event.reason == reason
+    assert event.wait_seconds == 30

@@ -166,18 +166,36 @@ def _wait(headers: dict, payload: dict, now: float) -> float | None:
     return max(waits) if waits else None
 
 
-def _restriction(path: str, status: int, headers: dict, body: str, payload: dict) -> str | None:
-    lowered = body[:_MAX_BODY].lower()
-    error_type = payload.get("error_type")
-    if headers.get("cf-mitigated", "").lower() == "challenge" or any(
-        marker in lowered
-        for marker in (
-            "<title>just a moment",
-            "cf-chl-",
-            "/cdn-cgi/challenge-platform/",
-            "cf-browser-verification",
+def _html_challenge(headers: dict, body: str | None) -> bool:
+    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if body is None or content_type != "text/html":
+        return False
+    # A post can discuss challenge markers; only the document head is authoritative here.
+    document = re.match(
+        r"\s*(?:<!doctype\s+html\b[^>]*>\s*)?<html\b[^>]*>\s*<head\b[^>]*>(.*?)</head\s*>",
+        body,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if document is None:
+        return False
+    head = document[1]
+    return bool(
+        re.search(r"<title\b[^>]*>\s*just a moment(?:\.{3})?\s*</title\s*>", head, re.IGNORECASE)
+        or re.search(
+            r"<script\b[^>]*\bsrc\s*=\s*(['\"])(?:https://linux\.do)?"
+            r"/cdn-cgi/challenge-platform/[^'\"]*\1",
+            head,
+            re.IGNORECASE,
         )
-    ):
+    )
+
+
+def _restriction(
+    path: str, status: int, headers: dict, body: str | None, payload: dict
+) -> str | None:
+    lowered = body.lower() if body is not None else ""
+    error_type = payload.get("error_type")
+    if headers.get("cf-mitigated", "").lower() == "challenge" or _html_challenge(headers, body):
         return "challenge"
     if headers.get("discourse-readonly", "").lower() == "true" or error_type == "read_only":
         return "read_only"
@@ -210,8 +228,8 @@ def classify_response(
         raise ReaderError("invalid_request")
     clean_headers = _headers(headers)
     valid_body = isinstance(body, str) and len(body) <= _MAX_BODY
-    safe_body = body if valid_body else ""
-    payload = _json_body(safe_body)
+    safe_body = body if valid_body else None
+    payload = _json_body(safe_body) if safe_body is not None else {}
     valid_request = _request_valid(request)
     topic_id = request[0] if valid_request and path == _TIMING_PATH else None
     details = {
@@ -228,7 +246,7 @@ def classify_response(
             wait_seconds=_wait(clean_headers or {}, payload, now),
             **details,
         )
-    if path != _TIMING_PATH and status == 200:
+    if path != _TIMING_PATH and status == 200 and valid_body:
         return None
     content_type = (clean_headers or {}).get("content-type", "").split(";", 1)[0].strip().lower()
     if (
