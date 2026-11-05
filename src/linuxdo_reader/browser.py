@@ -82,10 +82,7 @@ class BrowserDriver:
             raise ReaderError("invalid_request")
         self._generation += 1
         self._sink = sink
-        self._requests.clear()
-        for future in tuple(self._finishing.values()):
-            future.cancel()
-        self._finishing.clear()
+        # Requests retain their bounded original provenance: late restrictions remain actionable.
 
     @property
     def is_open(self) -> bool:
@@ -535,8 +532,6 @@ class BrowserDriver:
 
     async def _observe_response(self, response, metadata, finished):
         _, canonical, timing, generation, sink, started = metadata
-        if generation != self._generation:
-            return
         try:
             try:
                 completed = False
@@ -566,7 +561,8 @@ class BrowserDriver:
             self._finishing.pop(id(response.request), None)
 
     async def _deliver(self, event, generation, sink):
-        if generation == self._generation and sink is not None and sink is self._sink:
+        current = generation == self._generation and sink is self._sink
+        if sink is not None and (current or event.kind == "restriction"):
             try:
                 # Keep the caller task: restriction handling may cancel other coordinator tasks.
                 async with asyncio.timeout(10):

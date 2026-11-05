@@ -446,3 +446,45 @@ async def test_large_successful_html_uses_only_document_head_for_restrictions(
     driver._on_response(response)
     await driver._drain()
     assert [event.reason for event in events] == ([] if expected is None else [expected])
+
+
+@pytest.mark.parametrize("status,reason", [(429, "rate_limited"), (403, "forbidden")])
+@pytest.mark.parametrize("headers_before_detach", [False, True])
+async def test_stale_restriction_retains_original_sink_not_new_run(
+    tmp_path, status, reason, headers_before_detach
+):
+    driver = BrowserDriver(tmp_path)
+    captured, newer = [], []
+
+    async def original_sink(event):
+        captured.append(event)
+
+    async def newer_sink(event):
+        newer.append(event)
+
+    driver.set_sink(original_sink)
+    request = SimpleNamespace(
+        url="https://linux.do/topics/timings",
+        method="POST",
+        post_data="topic_id=1&topic_time=1&timings%5B1%5D=1",
+    )
+    driver._on_request(request)
+    response = SimpleNamespace(
+        request=request,
+        status=status,
+        headers={"retry-after": "120", "content-length": "0"},
+        body=AsyncMock(side_effect=RuntimeError("CDP empty body")),
+    )
+    if headers_before_detach:
+        driver._on_response(response)
+        await asyncio.sleep(0)
+    driver.set_sink(None)
+    driver.set_sink(newer_sink)
+    if not headers_before_detach:
+        driver._on_response(response)
+    driver._on_request_finished(request)
+    await driver._drain()
+    assert [event.reason for event in captured] == [reason]
+    assert captured[0].wait_seconds == 120
+    assert newer == []
+    assert not driver._requests and not driver._finishing

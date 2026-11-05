@@ -2,23 +2,27 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
+import time
 
 import pytest
 
 from linuxdo_reader.browser import BrowserDriver
-from linuxdo_reader.models import Identity, RunOptions
+from linuxdo_reader.coordinator import Coordinator
+from linuxdo_reader.models import Identity, ReaderError, RunOptions
+from linuxdo_reader.storage import Store
 
 
 @pytest.fixture
 def local_site():
     fixture = (Path(__file__).parent / "fixtures/discourse.html").read_bytes()
-    state = {"timing": 200, "body": b""}
+    state = {"timing": 200, "body": b"", "get_count": 0}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
         def do_GET(self):
+            state["get_count"] += 1
             data = {
                 "/session/current.json": b'{"current_user":{"id":1,"username":"reader"}}',
                 "/latest.json": (
@@ -40,6 +44,9 @@ def local_site():
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if "response_gate" in state:
+                state["request_started"].set()
+                state["response_gate"].wait(timeout=5)
             self.send_response(state["timing"])
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(state["body"])))
@@ -142,3 +149,41 @@ async def test_owned_browser_local_contract(tmp_path, local_site):
         await driver.close()
     assert not driver.is_open and not driver.process_exited()
     assert not driver._tasks
+
+
+@pytest.mark.parametrize("status,reason", [(429, "rate_limited"), (403, "forbidden")])
+async def test_delayed_restriction_after_stop_is_persisted_and_blocks_access(
+    tmp_path, local_site, status, reason
+):
+    origin, state = local_site
+    state.update(timing=status, request_started=threading.Event(), response_gate=threading.Event())
+    driver = BrowserDriver(tmp_path / "dedicated")
+    driver._test_origin = origin
+    driver._headless = True
+    store = Store(tmp_path / "reader.sqlite3")
+    coordinator = Coordinator(store, driver)
+    try:
+        await coordinator.command("login")
+        await coordinator.command("bind")
+        await coordinator.command("diagnose")
+        await driver._page.locator("#timing").click()
+        assert await asyncio.to_thread(state["request_started"].wait, 3)
+        await coordinator.command("stop")
+        assert coordinator.status()["run"]["state"] == "stopped"
+        state["response_gate"].set()
+        for _ in range(60):
+            if store.restriction(time.time()) is not None:
+                break
+            await asyncio.sleep(0.05)
+        restriction = store.restriction(time.time())
+        assert restriction is not None and restriction["reason"] == reason
+        assert coordinator.status()["run"]["state"] == "stopped"
+        assert coordinator.status()["counts"]["acknowledged"] == 0
+        before = state["get_count"]
+        with pytest.raises(ReaderError):
+            await coordinator.command("login")
+        assert state["get_count"] == before
+    finally:
+        state["response_gate"].set()
+        await coordinator.shutdown()
+        store.close()
