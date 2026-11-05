@@ -1,5 +1,6 @@
 """Loopback-only local controls. GET routes never operate the browser."""
 
+import asyncio
 import json
 import secrets
 from contextlib import asynccontextmanager
@@ -28,6 +29,7 @@ COMMANDS = frozenset(
     }
 )
 MAX_CONTROL_BYTES = 16384
+BODY_TIMEOUT_SECONDS = 3
 ASSETS = Path(__file__).parent / "static"
 
 
@@ -108,10 +110,14 @@ def create_app(coordinator, *, host="127.0.0.1", port=8771):
         if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
             return JSONResponse({"error": "json_required"}, status_code=415)
         raw = bytearray()
-        async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw) > MAX_CONTROL_BYTES:
-                return JSONResponse({"error": "request_too_large"}, status_code=413)
+        try:
+            async with asyncio.timeout(BODY_TIMEOUT_SECONDS):
+                async for chunk in request.stream():
+                    raw.extend(chunk)
+                    if len(raw) > MAX_CONTROL_BYTES:
+                        return JSONResponse({"error": "request_too_large"}, status_code=413)
+        except TimeoutError:
+            return JSONResponse({"error": "request_timeout"}, status_code=408)
         try:
             body = json.loads(raw)
             if (
@@ -135,7 +141,7 @@ def create_app(coordinator, *, host="127.0.0.1", port=8771):
     async def index():
         return FileResponse(ASSETS / "index.html", media_type="text/html")
 
-    @app.get("/{asset}")
+    @app.get("/static/{asset}")
     async def asset_file(asset: str):
         types = {"styles.css": "text/css", "app.js": "text/javascript"}
         if asset not in types:

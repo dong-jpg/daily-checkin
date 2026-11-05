@@ -54,6 +54,7 @@ def _serve(args):
                 port=args.port,
                 access_log=False,
                 log_level="warning",
+                timeout_graceful_shutdown=5,
             )
             print(f"Local dashboard: http://127.0.0.1:{args.port}", flush=True)
             print("Browser remains closed until an explicit login/reading action.", flush=True)

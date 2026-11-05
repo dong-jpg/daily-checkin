@@ -1,3 +1,6 @@
+import asyncio
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -154,6 +157,19 @@ def test_status_and_export_have_security_headers(client):
     assert "access-control-allow-origin" not in response.headers
 
 
+def test_all_page_assets_are_served_at_their_actual_urls(client):
+    html = client.get("/")
+    assert html.status_code == 200
+    assets = re.findall(r'(?:href|src)="(/static/[^\"]+)"', html.text)
+    assert len(assets) == 2
+    for path in assets:
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert len(response.content) > 100
+    assert "text/css" in client.get("/static/styles.css").headers["content-type"]
+    assert "javascript" in client.get("/static/app.js").headers["content-type"]
+
+
 def test_remote_binding_rejected(coordinator):
     with pytest.raises(ValueError):
         create_app(coordinator, host="0.0.0.0")
@@ -178,4 +194,50 @@ def test_duplicate_and_non_ascii_token_are_denied(client, coordinator):
     )
     headers = {b"Origin": b"http://127.0.0.1:8771", b"X-Reader-Token": b"\xff"}
     assert client.post("/api/control", json={"action": "login"}, headers=headers).status_code == 403
+    assert coordinator.commands == []
+
+
+async def test_unfinished_authenticated_upload_has_receive_deadline(monkeypatch):
+    from linuxdo_reader import web
+
+    monkeypatch.setattr(web, "BODY_TIMEOUT_SECONDS", 0.05, raising=False)
+    coordinator = LocalCoordinator()
+    app = create_app(coordinator)
+    with TestClient(app, base_url="http://127.0.0.1:8771") as client:
+        token = client.get("/api/bootstrap").json()["token"]
+        first = True
+        sent = []
+
+        async def receive():
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b'{"action":', "more_body": True}
+            await asyncio.Event().wait()
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/control",
+            "raw_path": b"/api/control",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"127.0.0.1:8771"),
+                (b"origin", b"http://127.0.0.1:8771"),
+                (b"content-type", b"application/json"),
+                (b"x-reader-token", token.encode()),
+            ],
+            "server": ("127.0.0.1", 8771),
+            "client": ("127.0.0.1", 23456),
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=0.5)
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 408
     assert coordinator.commands == []

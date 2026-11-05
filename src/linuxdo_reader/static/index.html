@@ -43,6 +43,7 @@
           <button type="button" data-action="diagnose" disabled>运行被动诊断</button>
           <button type="button" data-action="recheck" disabled>重新检查访问限制</button>
         </div>
+        <p class="helper">先登录并绑定账号，再运行诊断，在专用浏览器中手动打开一个话题。适配器验证通过后，点「结束本次」退出诊断，再开始阅读。</p>
         <details class="diagnostic-more">
           <summary>浏览器诊断操作</summary>
           <p class="helper">以下操作可能访问站点；不会清除冷却或绕过验证。</p>
@@ -137,7 +138,7 @@
 
       <section class="panel event-panel" aria-labelledby="events-heading">
         <div class="section-title"><div><span class="eyebrow">LOCAL EVIDENCE</span><h2 id="events-heading">诊断与证据记录</h2></div><a id="export-link" class="export-link" href="/api/export" download="linuxdo-reader-evidence.json">导出本地 JSON <span aria-hidden="true">↓</span></a></div>
-        <p class="helper">按记录时间展示，最多显示最近 100 条；完整内容请导出。页面刷新只读取本地服务，不触发站点请求。</p>
+        <p class="helper">按记录时间展示，最多显示最近 50 条；完整内容请导出。页面刷新只读取本地服务，不触发站点请求。</p>
         <ol id="events" class="event-list"><li class="empty-state">尚未获取本地记录。未知状态不会记作成功。</li></ol>
       </section>
       <footer class="page-footer"><span>有限运行 / 尊重限制 / 不伪造阅读</span><span>所有控制仍由本地服务校验</span></footer>

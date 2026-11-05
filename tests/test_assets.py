@@ -195,6 +195,22 @@ def test_unknown_restriction_disables_site_access(assets):
     assert "start: !running && !restricted" in js
 
 
+def test_passive_preflight_and_resumable_states_have_usable_controls(assets):
+    js = assets["app.js"]
+    html = assets["index.html"]
+    assert "diagnose: open && Boolean(status.identity)" in js
+    assert '"paused", "interrupted", "uncertain", "needs_user", "cooldown"' in js
+    assert "resume: resumable.has(run.state)" in js
+    assert "diagnostic_refresh: open && (!running || diagnosing)" in js
+    assert "手动打开一个话题" in html
+    assert "结束本次" in html
+    assert "50 条" in html
+
+
+def test_diagnostic_mode_uses_the_coordinator_mode_name(assets):
+    assert 'diagnosing: "被动诊断"' in assets["app.js"]
+
+
 def test_completed_diagnostics_do_not_permanently_disable_summary_refresh(assets):
     js = assets["app.js"]
     assert 'const diagnosing = run.state === "diagnosing" || (running &&' in js

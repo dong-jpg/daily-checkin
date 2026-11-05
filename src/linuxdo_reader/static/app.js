@@ -5,6 +5,7 @@
   const MAX_POLL_FAILURES = 3;
   const POLL_DELAY = 4000;
   const activeStates = new Set(["reading", "diagnosing", "settling", "resting", "paused", "stopping", "recovering"]);
+  const resumable = new Set(["paused", "interrupted", "uncertain", "needs_user", "cooldown"]);
   const stateLabels = {
     reading: "阅读中", diagnosing: "诊断中", settling: "等待证据确认", resting: "按预算休息",
     paused: "已暂停", stopping: "正在结束", stopped: "已结束", completed: "本次已完成",
@@ -109,17 +110,17 @@
     const enabled = {
       login: !running && !restricted,
       bind: open && !running && !restricted,
-      diagnose: !running && !restricted,
+      diagnose: open && Boolean(status.identity) && !running && !restricted,
       start: !running && !restricted && Boolean(status.identity) && status.adapter_validated === true,
       pause: ["reading", "settling", "resting", "recovering"].includes(run.state),
-      resume: run.state === "paused" && !restricted,
+      resume: resumable.has(run.state) && run.mode === "reading" && !restricted,
       stop: Boolean(run.id) && !["stopped", "completed", "interrupted"].includes(run.state),
       close: open,
       refresh_summary: open && Boolean(status.identity) && !restricted && !diagnosing,
       recheck: !running && canRecheck && (!status.restriction || status.restriction.eligible !== false),
-      diagnostic_refresh: open && !running && !restricted,
-      diagnostic_new_tab: !running && !restricted,
-      diagnostic_restart: !running && !restricted,
+      diagnostic_refresh: open && (!running || diagnosing) && !restricted,
+      diagnostic_new_tab: open && (!running || diagnosing) && !restricted,
+      diagnostic_restart: open && (!running || diagnosing) && !restricted,
     };
     document.querySelectorAll("[data-action]").forEach((button) => {
       button.disabled = !ready || !enabled[button.dataset.action];
@@ -187,7 +188,7 @@
     badge("run-state", state, ["uncertain", "cooldown", "needs_user", "interrupted"].includes(run.state) ? "caution" : "");
     setText("run-heading", activeStates.has(run.state) ? "守住这一次的阅读边界。" : "先确认，再开始。");
     setText("run-id", typeof run.id === "string" || finite(run.id) ? String(run.id) : "--");
-    const modes = { reading: "阅读模式", read: "阅读模式", diagnostic: "被动诊断", diagnose: "被动诊断" };
+    const modes = { reading: "阅读模式", read: "阅读模式", diagnosing: "被动诊断", diagnostic: "被动诊断", diagnose: "被动诊断" };
     setText("run-mode", modes[run.mode] || "模式未确认");
     setText("run-reason", run.reason ? reasonText(run.reason) : "尚无已确认的任务原因");
     setText("active-seconds", duration(run.active_seconds));
