@@ -91,6 +91,32 @@ async def test_blank_failure_never_reports_fully_stopped(rig):
     assert "restart" not in browser.calls
 
 
+async def test_disconnected_browser_stop_requires_confirmed_document_removal(rig):
+    coordinator, browser, _, _ = rig
+    await start(coordinator)
+    browser.is_open = False
+    browser.fail_blank = True
+    await coordinator.command("stop")
+    assert state(coordinator) == "needs_user"
+    assert coordinator.status()["run"]["reason"] == "manual_close_required"
+    assert "blank" in browser.calls
+
+
+async def test_disconnected_browser_cannot_enter_rest_without_cleanup(rig):
+    coordinator, browser, _, _ = rig
+    await start(coordinator)
+    coordinator._task.cancel()
+    await asyncio.gather(coordinator._task, return_exceptions=True)
+    browser.is_open = False
+    browser.fail_blank = True
+    coordinator._since_rest = coordinator._options.rest_after_seconds
+    with pytest.raises(RuntimeError, match="secret_cleanup_failure"):
+        await asyncio.wait_for(
+            coordinator._rest_if_due(coordinator._generation, reopen=False), timeout=0.1
+        )
+    assert state(coordinator) == "reading"
+
+
 async def test_exact_evidence_sets_and_late_callback_fence(rig):
     coordinator, browser, store, _ = rig
     await start(coordinator)
@@ -563,6 +589,143 @@ async def test_passive_preflight_requires_bound_visible_topic_contract(rig, inva
     await eventually(lambda: "snapshot" in browser.calls)
     await asyncio.sleep(0.02)
     assert not coordinator.status()["adapter_validated"]
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_passive_identity_loss_halts_and_fences_following_ack(rig, unknown):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    captured_sink = browser.sink
+    browser.user = None if unknown else Identity(8, "other")
+    await eventually(lambda: state(coordinator) == "needs_user")
+    assert coordinator.status()["run"]["reason"] == (
+        "identity_unknown" if unknown else "identity_mismatch"
+    )
+    await browser.emit(browser.ack((99,)))
+    await captured_sink(browser.ack((98,)))
+    assert coordinator.status()["counts"]["acknowledged"] == 0
+    assert not coordinator.status()["adapter_validated"]
+    assert not any(call in browser.calls for call in ("blank", "close", "scroll", "restart"))
+    assert not any(isinstance(call, tuple) and call[0] == "topic" for call in browser.calls)
+
+
+async def test_passive_snapshot_failure_does_not_keep_attributing_evidence(rig):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+
+    async def unsupported_snapshot():
+        raise ReaderError("adapter_unsupported")
+
+    browser.snapshot = unsupported_snapshot
+    await coordinator.command("diagnose")
+    await eventually(lambda: state(coordinator) == "needs_user")
+    await browser.emit(browser.ack((99,)))
+    assert coordinator.status()["counts"]["acknowledged"] == 0
+    assert "blank" not in browser.calls and "close" not in browser.calls
+
+
+async def test_manual_diagnostic_identity_mismatch_halts_passive_run_immediately(rig):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+
+    async def change_account(_action):
+        browser.user = Identity(8, "other")
+
+    browser.diagnostic_action = change_account
+    with pytest.raises(ReaderError, match="identity_mismatch"):
+        await coordinator.command("diagnostic_refresh")
+    await browser.emit(browser.ack((99,)))
+    assert state(coordinator) == "needs_user"
+    assert coordinator.status()["counts"]["acknowledged"] == 0
+    assert "blank" not in browser.calls and "close" not in browser.calls
+
+
+async def test_busy_command_does_not_halt_passive_diagnosis(rig):
+    coordinator, browser, _, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    with pytest.raises(ReaderError, match="busy"):
+        await coordinator.command("start")
+    assert state(coordinator) == "diagnosing"
+    assert "blank" not in browser.calls
+
+
+async def test_passive_snapshot_records_exact_evidence_once_and_subtracts_ack(rig):
+    coordinator, browser, store, _ = rig
+    browser.visible, browser.unread = (1, 2, 5), (2, 5)
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    await eventually(lambda: coordinator.status()["counts"]["observed"] == 3)
+    assert coordinator.status()["counts"] == {
+        "observed": 3, "acknowledged": 0, "uncertain": 2,
+    }
+    first_events = store.export_events()
+    assert [event["kind"] for event in first_events] == ["visibility", "observed", "uncertain"]
+    snapshots = browser.calls.count("snapshot")
+    await eventually(lambda: browser.calls.count("snapshot") >= snapshots + 2)
+    assert store.export_events() == first_events
+    await browser.emit(browser.ack((2,)))
+    assert coordinator.status()["counts"]["uncertain"] == 1
+    browser.unread = ()
+    snapshots = browser.calls.count("snapshot")
+    await eventually(lambda: browser.calls.count("snapshot") > snapshots)
+    assert coordinator.status()["counts"]["uncertain"] == 1
+    browser.topic_id = 43
+    browser.visible, browser.unread = (5,), (5,)
+    await eventually(lambda: coordinator.status()["counts"]["observed"] == 4)
+    assert coordinator.status()["counts"]["uncertain"] == 2
+    run_id = coordinator.status()["run"]["id"]
+    assert [(key.topic_id, key.post_number) for key in store.post_sets(run_id)["observed"]] == [
+        (42, 1), (42, 2), (42, 5), (43, 5),
+    ]
+    await coordinator.command("stop")
+    assert not any(call in browser.calls for call in ("topics", "summary", "scroll", "blank"))
+    assert not any(isinstance(call, tuple) and call[0] == "topic" for call in browser.calls)
+
+
+async def test_passive_visibility_history_records_only_transitions(rig):
+    coordinator, browser, store, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+
+    def visibility():
+        return [event["visibility"] for event in store.export_events()
+                if event["kind"] == "visibility"]
+
+    await eventually(lambda: visibility() == ["visible"])
+    browser.visibility = "hidden"
+    browser.visible = (99,)
+    await eventually(lambda: visibility() == ["visible", "hidden"])
+    snapshots = browser.calls.count("snapshot")
+    await eventually(lambda: browser.calls.count("snapshot") > snapshots)
+    assert visibility() == ["visible", "hidden"]
+    assert coordinator.status()["counts"]["observed"] == 1
+    browser.visibility = "visible"
+    await eventually(lambda: visibility() == ["visible", "hidden", "visible"])
+    assert coordinator.status()["counts"]["observed"] == 2
+
+
+async def test_stopped_passive_snapshot_cannot_record_into_next_run(rig):
+    coordinator, browser, store, _ = rig
+    await prepare(coordinator)
+    await coordinator.command("diagnose")
+    await eventually(lambda: coordinator.status()["counts"]["observed"] == 1)
+    old_sink = browser.sink
+    old_generation = coordinator._generation
+    await coordinator.command("stop")
+    browser.visible = (2,)
+    await coordinator.command("diagnose")
+    await eventually(lambda: coordinator.status()["counts"]["observed"] == 1)
+    events = store.export_events()
+    await old_sink(Evidence("observed", coordinator.clock(), 42, (99,)))
+    await old_sink(browser.ack((99,)))
+    await coordinator._diagnose(old_generation)
+    assert store.export_events() == events
+    assert coordinator.status()["counts"] == {
+        "observed": 1, "acknowledged": 0, "uncertain": 0,
+    }
 
 
 async def test_passive_snapshots_do_not_overlap_manual_diagnostic_action(rig):

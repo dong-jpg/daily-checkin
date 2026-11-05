@@ -6,6 +6,8 @@ import pytest
 
 from linuxdo_reader.browser import BrowserDriver
 from linuxdo_reader.models import Evidence, Identity, ReaderError, RunOptions
+from linuxdo_reader.coordinator import Coordinator
+from linuxdo_reader.storage import Store
 
 
 def test_construction_and_process_status_are_passive(tmp_path):
@@ -156,6 +158,24 @@ async def test_blank_timeout_reports_failure(tmp_path):
         await driver.blank()
 
 
+@pytest.mark.parametrize("process_state", ["never_opened", "exited", "disconnected"])
+async def test_blank_requires_process_or_document_absence_not_cdp_disconnect(
+    tmp_path, process_state
+):
+    driver = BrowserDriver(tmp_path)
+    if process_state != "never_opened":
+        driver._process = Mock(poll=Mock(return_value=0 if process_state == "exited" else None))
+        driver._browser = Mock(is_connected=Mock(return_value=False))
+    if process_state == "disconnected":
+        with pytest.raises(ReaderError, match="browser_disconnected"):
+            await driver.blank()
+        driver._process.terminate.assert_not_called()
+        driver._process.kill.assert_not_called()
+    else:
+        await driver.blank()
+    assert not tmp_path.joinpath("DevToolsActivePort").exists()
+
+
 async def test_confirmed_zero_length_does_not_require_cdp_body(tmp_path):
     driver = BrowserDriver(tmp_path)
     response = SimpleNamespace(
@@ -218,6 +238,78 @@ async def test_unavailable_forbidden_body_preserves_restriction(tmp_path):
     driver._on_response(response)
     await driver._drain()
     assert events[0].reason == "forbidden"
+
+
+@pytest.mark.parametrize("action", ["close", "shutdown"])
+@pytest.mark.parametrize("observer_started", [False, True])
+async def test_known_header_restriction_survives_close_before_body(
+    tmp_path, action, observer_started
+):
+    driver = BrowserDriver(tmp_path / "profile")
+    store = Store(tmp_path / "reader.sqlite3")
+    coordinator = Coordinator(store, driver)
+    body_started = asyncio.Event()
+
+    async def delayed_body():
+        body_started.set()
+        await asyncio.Event().wait()
+
+    request = SimpleNamespace(
+        url="https://linux.do/topics/timings", method="POST",
+        post_data="topic_id=1&topic_time=1&timings%5B1%5D=1",
+    )
+    response = SimpleNamespace(
+        request=request, status=429, headers={"retry-after": "120"}, body=delayed_body
+    )
+    try:
+        driver._on_request(request)
+        driver._on_response(response)
+        if observer_started:
+            await asyncio.wait_for(body_started.wait(), timeout=1)
+        if action == "shutdown":
+            await coordinator.shutdown()
+        else:
+            await coordinator.command("close")
+        restriction = store.restriction(coordinator.clock())
+        assert restriction is not None
+        assert restriction["reason"] == "rate_limited"
+        assert restriction["until"] - restriction["imposed_at"] == 120
+        assert not driver._tasks
+    finally:
+        await coordinator.shutdown()
+        store.close()
+
+
+async def test_header_restriction_is_persisted_before_body_and_extended_by_body(tmp_path):
+    driver = BrowserDriver(tmp_path / "profile")
+    store = Store(tmp_path / "reader.sqlite3")
+    coordinator = Coordinator(store, driver)
+    body_started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_body():
+        body_started.set()
+        await release.wait()
+        return b'{"extras":{"wait_seconds":300}}'
+
+    request = SimpleNamespace(url="https://linux.do/latest.json", method="GET")
+    response = SimpleNamespace(
+        request=request, status=429, headers={"retry-after": "120"}, body=delayed_body
+    )
+    try:
+        driver._on_request(request)
+        driver._on_response(response)
+        await asyncio.wait_for(body_started.wait(), timeout=1)
+        restriction = store.restriction(coordinator.clock())
+        assert restriction is not None
+        assert restriction["until"] - restriction["imposed_at"] == 120
+        release.set()
+        await driver._drain()
+        restriction = store.restriction(coordinator.clock())
+        assert restriction["until"] - restriction["imposed_at"] == 300
+    finally:
+        release.set()
+        await coordinator.shutdown()
+        store.close()
 
 
 async def test_oversized_api_body_cannot_parse_as_json(tmp_path):
@@ -397,6 +489,37 @@ async def test_cancelled_close_still_terminates_owned_process(tmp_path):
         await closing
     process.terminate.assert_called_once()
     assert not driver.process_exited()
+
+
+async def test_cancelled_close_during_restriction_delivery_still_cleans_owned_process(tmp_path):
+    driver = BrowserDriver(tmp_path)
+    process = Mock(poll=Mock(return_value=None))
+    process.terminate.side_effect = lambda: setattr(process.poll, "return_value", 0)
+    driver._process = process
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def sink(_event):
+        entered.set()
+        await release.wait()
+
+    driver.set_sink(sink)
+    request = SimpleNamespace(url="https://linux.do/latest.json", method="GET")
+    driver._on_request(request)
+    driver._on_response(SimpleNamespace(
+        request=request, status=429, headers={"retry-after": "120"},
+        body=AsyncMock(return_value=b""),
+    ))
+    await entered.wait()
+    closing = asyncio.create_task(driver.close())
+    try:
+        await asyncio.sleep(0)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        process.terminate.assert_called_once()
+    finally:
+        release.set()
+        await driver.close()
 
 
 async def test_stalled_close_finishes_within_outer_shutdown_budget(tmp_path):

@@ -50,8 +50,15 @@ def local_site():
             self.send_response(state["timing"])
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(state["body"])))
+            if "retry_after" in state:
+                self.send_header("Retry-After", state["retry_after"])
             self.end_headers()
-            self.wfile.write(state["body"])
+            if "body_gate" in state:
+                state["body_gate"].wait(timeout=5)
+            try:
+                self.wfile.write(state["body"])
+            except ConnectionError:
+                pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -185,5 +192,39 @@ async def test_delayed_restriction_after_stop_is_persisted_and_blocks_access(
         assert state["get_count"] == before
     finally:
         state["response_gate"].set()
+        await coordinator.shutdown()
+        store.close()
+
+
+@pytest.mark.parametrize("action", ["close", "shutdown"])
+async def test_header_only_429_survives_owned_browser_close(tmp_path, local_site, action):
+    origin, state = local_site
+    state.update(timing=429, retry_after="120", body=b"delayed", body_gate=threading.Event())
+    driver = BrowserDriver(tmp_path / "dedicated")
+    driver._test_origin = origin
+    driver._headless = True
+    store = Store(tmp_path / "reader.sqlite3")
+    coordinator = Coordinator(store, driver)
+    headers_received = asyncio.Event()
+    try:
+        await coordinator.command("login")
+        await coordinator.command("bind")
+        await coordinator.command("diagnose")
+        driver._context.on(
+            "response", lambda response: headers_received.set() if response.status == 429 else None
+        )
+        await driver._page.locator("#timing").click()
+        await asyncio.wait_for(headers_received.wait(), timeout=3)
+        if action == "shutdown":
+            await coordinator.shutdown()
+        else:
+            await coordinator.command("close")
+        restriction = store.restriction(time.time())
+        assert restriction is not None and restriction["reason"] == "rate_limited"
+        assert restriction["until"] - restriction["imposed_at"] == 120
+        assert coordinator.status()["counts"]["acknowledged"] == 0
+        assert not driver.is_open and not driver._tasks
+    finally:
+        state["body_gate"].set()
         await coordinator.shutdown()
         store.close()

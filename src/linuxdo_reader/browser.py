@@ -53,6 +53,7 @@ class BrowserDriver:
         self._requests = {}
         self._finishing = {}
         self._tasks: set[asyncio.Task] = set()
+        self._restriction_tasks: set[asyncio.Task] = set()
         self._stream_ids: set[int] = set()
         self._seen_ids: set[int] = set()
         self._topic_id = None
@@ -431,6 +432,8 @@ class BrowserDriver:
             raise ReaderError("browser_disconnected") from None
 
     async def blank(self) -> None:
+        if self._process is None or self._process.poll() is not None:
+            return
         self._check_open()
         try:
             await asyncio.wait_for(
@@ -471,7 +474,10 @@ class BrowserDriver:
 
     def _on_request(self, request):
         canonical = self._canonical(request.url)
-        if canonical is None or self._sink is None or len(self._requests) >= 2048:
+        if (
+            canonical is None or self._sink is None
+            or len(self._requests) + len(self._tasks) >= 2048
+        ):
             return
         if request.method != "GET" and not (
             request.method == "POST" and canonical == ORIGIN + "/topics/timings"
@@ -493,10 +499,26 @@ class BrowserDriver:
 
     def _on_response(self, response):
         metadata = self._requests.pop(id(response.request), None)
-        if metadata is not None and metadata[0] is response.request and len(self._tasks) < 64:
+        if metadata is not None and metadata[0] is response.request:
+            preliminary = classify_response(
+                metadata[1], response.status, self._safe_headers(response), None, time.time(),
+                metadata[2], (time.monotonic() - metadata[5]) * 1000,
+            )
+            delivery = None
+            if preliminary is not None and preliminary.kind == "restriction":
+                # Header-known restrictions must survive body cancellation and close.
+                delivery = self._schedule(
+                    self._deliver(preliminary, metadata[3], metadata[4]), restriction=True
+                )
+            else:
+                preliminary = None
+            if len(self._tasks) >= 64:
+                return
             finished = asyncio.get_running_loop().create_future()
             self._finishing[id(response.request)] = finished
-            self._schedule(self._observe_response(response, metadata, finished))
+            self._schedule(
+                self._observe_response(response, metadata, finished, preliminary, delivery)
+            )
 
     def _on_request_finished(self, request):
         finished = self._finishing.pop(id(request), None)
@@ -517,22 +539,30 @@ class BrowserDriver:
                 )
             )
 
-    def _schedule(self, coroutine):
-        if len(self._tasks) >= 64:
+    def _schedule(self, coroutine, *, restriction=False):
+        if not restriction and len(self._tasks) >= 64:
             coroutine.close()
             return
         task = asyncio.create_task(coroutine)
         self._tasks.add(task)
+        if restriction:
+            self._restriction_tasks.add(task)
         task.add_done_callback(self._task_done)
+        return task
 
     def _task_done(self, task):
         self._tasks.discard(task)
+        self._restriction_tasks.discard(task)
         if not task.cancelled():
             task.exception()
 
-    async def _observe_response(self, response, metadata, finished):
+    async def _observe_response(
+        self, response, metadata, finished, preliminary=None, delivery=None
+    ):
         _, canonical, timing, generation, sink, started = metadata
         try:
+            if delivery is not None:
+                await asyncio.shield(delivery)
             try:
                 completed = False
                 if response.headers.get("content-length") == "0":
@@ -551,7 +581,11 @@ class BrowserDriver:
                 timing,
                 (time.monotonic() - started) * 1000,
             )
-            if event is not None:
+            if event is not None and (
+                preliminary is None
+                or (event.reason, event.wait_seconds)
+                != (preliminary.reason, preliminary.wait_seconds)
+            ):
                 await self._deliver(event, generation, sink)
         except Exception:
             await self._deliver(
@@ -583,14 +617,14 @@ class BrowserDriver:
     async def close(self) -> None:
         self._intentional_close = True
         self._requests.clear()
-        for future in tuple(self._finishing.values()):
-            future.cancel()
-        self._finishing.clear()
-        pending = tuple(task for task in self._tasks if task is not asyncio.current_task())
-        for task in pending:
-            task.cancel()
+        restrictions = tuple(
+            task for task in self._restriction_tasks if task is not asyncio.current_task()
+        )
         process = self._process
         try:
+            if restrictions:
+                await asyncio.wait(restrictions, timeout=1)
+            pending = self._cancel_observers()
             if pending:
                 await asyncio.wait(pending, timeout=1)
             if self._browser is not None and self._browser.is_connected():
@@ -602,6 +636,7 @@ class BrowserDriver:
                     pass
             await self._wait_process(process, 0.25)
         finally:
+            self._cancel_observers()
             # Even caller cancellation must not strand a live owned process/profile endpoint.
             if process is not None and process.poll() is None:
                 try:
@@ -626,6 +661,15 @@ class BrowserDriver:
                 self._process = None
         if self._process is not None:
             raise ReaderError("manual_close_required")
+
+    def _cancel_observers(self):
+        for future in tuple(self._finishing.values()):
+            future.cancel()
+        self._finishing.clear()
+        pending = tuple(task for task in self._tasks if task is not asyncio.current_task())
+        for task in pending:
+            task.cancel()
+        return pending
 
     @staticmethod
     async def _wait_process(process, seconds):

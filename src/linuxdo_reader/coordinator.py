@@ -34,6 +34,7 @@ class Coordinator:
         self._close_requested = False
         self._closed = False
         self._adapter_validated = False
+        self._diagnostic_visibility = None
         summaries = store.summaries()
         self._last_summary = summaries[-1]["fetched_at"] if summaries else None
         self._options = RunOptions()
@@ -158,14 +159,16 @@ class Coordinator:
         await self._observe(event, self._run["id"] if self._run else None, self._generation)
 
     async def _observe(self, event, run_id, generation):
-        if not isinstance(event, Evidence) or self._closed:
+        if not isinstance(event, Evidence) or (self._closed and not self._halting()):
             return
         if event.kind == "restriction":
+            # Shutdown gates controls first, but close still drains known restrictions.
             self.store.restrict(
                 event.reason or "response_unsupported", self.clock(), event.wait_seconds
             )
         if (
-            generation != self._generation
+            self._closed
+            or generation != self._generation
             or not self._run
             or run_id != self._run["id"]
             or self._run["state"] not in ACTIVE_STATES
@@ -275,7 +278,15 @@ class Coordinator:
                     return self.status()
                 raise
             except ReaderError as error:
-                if self._run and self._run["state"] in ACTIVE_STATES and not self._busy():
+                if (
+                    self._run and self._run["state"] in ACTIVE_STATES
+                    and (
+                        not self._busy()
+                        or (action in DIAGNOSTIC_ACTIONS and self._run["state"] == "diagnosing")
+                    )
+                ):
+                    if self._run["state"] == "diagnosing":
+                        self._adapter_validated = False
                     target = (
                         "completed"
                         if error.code in {"deadline", "daily_budget", "post_budget"}
@@ -327,6 +338,7 @@ class Coordinator:
         self._observing_seconds = 0.0
         self._pending = {}
         self._current_topic = None
+        self._diagnostic_visibility = None
         self._attach(self._run["id"], self._generation)
 
     async def _resume(self, generation):
@@ -403,24 +415,63 @@ class Coordinator:
                         )
                     except (ReaderError, ConnectionError):
                         self._adapter_validated = False
+                        raise
                     else:
                         identity = self.store.identity()
+                        if identity is None or snapshot.identity is None:
+                            self._adapter_validated = False
+                            raise ReaderError("identity_unknown")
+                        if (snapshot.identity.user_id, snapshot.identity.origin) != (
+                            identity.user_id, identity.origin
+                        ):
+                            self._adapter_validated = False
+                            raise ReaderError("identity_mismatch")
                         self._adapter_validated = bool(
-                            identity
-                            and snapshot.identity
-                            and snapshot.identity.user_id == identity.user_id
-                            and snapshot.identity.origin == identity.origin
-                            and snapshot.topic_id is not None
+                            snapshot.topic_id is not None
                             and snapshot.marker_supported
                             and snapshot.visible_posts
                             and snapshot.visibility == "visible"
                         )
+                        self._record_diagnostic_snapshot(snapshot, identity, generation)
                 await asyncio.sleep(min(0.5, max(0.001, self._remaining())))
             await self._halt("deadline", "completed", cleanup=False)
         except asyncio.CancelledError:
             pass
         except ReaderError as error:
             await self._halt(error.code, "needs_user", cleanup=False)
+        except ConnectionError:
+            await self._halt("browser_disconnected", "needs_user", cleanup=False)
+
+    def _record_diagnostic_snapshot(self, snapshot, identity, generation):
+        self._check_generation(generation)
+        run_id = self._run["id"]
+        if snapshot.visibility != self._diagnostic_visibility:
+            self.store.record(
+                run_id, identity,
+                Evidence("visibility", self.clock(), visibility=snapshot.visibility),
+            )
+            self._diagnostic_visibility = snapshot.visibility
+        if snapshot.topic_id is None or snapshot.visibility != "visible":
+            return
+        records = self.store.post_sets(run_id, snapshot.topic_id)
+        visible = set(snapshot.visible_posts)
+        observed = visible - {key.post_number for key in records["observed"]}
+        if observed:
+            self.store.record(
+                run_id, identity,
+                Evidence("observed", self.clock(), snapshot.topic_id, tuple(sorted(observed))),
+            )
+        if snapshot.marker_supported:
+            known = {key.post_number for key in records["uncertain"] + records["acknowledged"]}
+            required = (set(snapshot.unread_posts) & visible) - known
+            if required:
+                self.store.record(
+                    run_id, identity,
+                    Evidence(
+                        "uncertain", self.clock(), snapshot.topic_id, tuple(sorted(required)),
+                        reason="reading_uncertain",
+                    ),
+                )
 
     def _checkpoint(self, state="partial"):
         if self._run and self._current_topic:
@@ -664,8 +715,8 @@ class Coordinator:
             return False
 
     async def _blank(self):
-        if self.browser.is_open:
-            await asyncio.wait_for(self.browser.blank(), timeout=5)
+        # A disconnected control channel does not prove the document is gone.
+        await asyncio.wait_for(self.browser.blank(), timeout=5)
 
     def _request_halt(self, reason, target, *, cleanup=True, close=False):
         if self._halting():
