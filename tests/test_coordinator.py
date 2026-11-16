@@ -40,6 +40,28 @@ async def test_startup_status_does_not_open_or_query_browser(rig):
     assert browser.calls == []
 
 
+async def test_wait_finished_and_no_recovery_policy(tmp_path):
+    clock = FakeClock()
+    store = Store(tmp_path / "reader.sqlite3")
+    browser = FakeBrowser(clock)
+    coordinator = Coordinator(
+        store, browser, clock=clock.time, monotonic=clock.monotonic, allow_recovery=False
+    )
+    try:
+        browser.exited = True
+        await start(coordinator)
+        finished = await asyncio.wait_for(coordinator.wait_finished(), timeout=1)
+        assert finished["state"] == "needs_user"
+        assert finished["reason"] == "browser_disconnected"
+        assert finished["restart_count"] == 0
+        assert "restart" not in browser.calls
+        await coordinator.shutdown()
+        assert store.latest_run()["reason"] == "browser_disconnected"
+    finally:
+        await coordinator.shutdown()
+        store.close()
+
+
 async def test_diagnostics_never_scroll_or_poll_summary(rig):
     coordinator, browser, _, _ = rig
     await prepare(coordinator)
@@ -257,6 +279,24 @@ async def test_resume_does_not_reset_run_deadline(rig):
         await coordinator.command("resume")
     assert coordinator.status()["run"]["deadline"] == saved["deadline"]
     assert "restart" not in browser.calls
+
+
+async def test_resume_after_clock_rollback_retains_monotonic_deadline(rig):
+    coordinator, browser, _, clock = rig
+    await start(coordinator, max_run_seconds=10)
+    await eventually(lambda: "snapshot" in browser.calls)
+    clock.advance(6)
+    await coordinator.command("pause")
+    saved = coordinator.status()["run"]
+    clock.now -= 120
+    browser.snapshot_clock_advance = 5
+    previous_scrolls = browser.calls.count("scroll")
+    await coordinator.command("resume")
+    finished = await asyncio.wait_for(coordinator.wait_finished(), 1)
+    assert finished["state"] == "completed"
+    assert finished["reason"] == "deadline"
+    assert finished["deadline"] == saved["deadline"]
+    assert browser.calls.count("scroll") == previous_scrolls
 
 
 async def test_daily_budget_prevents_new_browser_access(rig):

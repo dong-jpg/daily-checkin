@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import time
 from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import async_playwright
 
 from .adapter import parse_identity, parse_summary, parse_topic, parse_topics
+from .browser_profile import BrowserProfile
 from .evidence import classify_response, parse_timing_request
 from .models import ORIGIN, Evidence, Identity, PageSnapshot, ReaderError, RunOptions
 
@@ -36,15 +39,54 @@ Sink = Callable[[Evidence], Awaitable[None]]
 
 
 class BrowserDriver:
-    def __init__(self, profile_dir: Path, channel: str = "msedge"):
-        if channel not in ("msedge", "chrome"):
+    def __init__(
+        self, profile_dir: Path, channel: str = "msedge", *,
+        executable_path: Path | None = None, headless: bool = False,
+    ):
+        if channel not in ("msedge", "chrome", "chromium") or type(headless) is not bool:
             raise ReaderError("invalid_request")
         self.profile_dir = Path(profile_dir).resolve()
         local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")).resolve()
-        for default in (local / "Microsoft/Edge/User Data", local / "Google/Chrome/User Data"):
+        defaults = [
+            local / "Microsoft/Edge/User Data", local / "Google/Chrome/User Data",
+            local / "Chromium/User Data",
+        ]
+        if sys.platform.startswith("linux"):
+            roots = {Path.home() / ".config"}
+            for variable in ("XDG_CONFIG_HOME", "CHROME_CONFIG_HOME"):
+                value = os.environ.get(variable)
+                if value and Path(value).is_absolute():
+                    roots.add(Path(value))
+            for root in roots:
+                defaults.extend(root / name for name in (
+                    "google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium",
+                    "microsoft-edge", "microsoft-edge-beta", "microsoft-edge-dev",
+                ))
+            defaults.extend([
+                Path.home() / "snap/chromium/common/chromium",
+                Path.home() / ".var/app/org.chromium.Chromium/config/chromium",
+                Path.home() / ".var/app/com.google.Chrome/config/google-chrome",
+                Path.home() / ".var/app/com.microsoft.Edge/config/microsoft-edge",
+            ])
+            user_data = os.environ.get("CHROME_USER_DATA_DIR")
+            if user_data and Path(user_data).is_absolute():
+                defaults.append(Path(user_data))
+        for default in defaults:
+            default = default.resolve()
             if self.profile_dir == default or default in self.profile_dir.parents:
                 raise ReaderError("invalid_request")
+        if executable_path is not None:
+            try:
+                executable_path = Path(executable_path)
+            except TypeError:
+                raise ReaderError("invalid_request") from None
+            if not executable_path.is_absolute():
+                raise ReaderError("invalid_request")
+            # Some launchers (including snap) select the app from their invoked path.
+            executable_path = executable_path.absolute()
+        self.executable_path = executable_path
         self.channel = channel
+        self._profile = BrowserProfile(self.profile_dir)
         self._process = None
         self._intentional_close = False
         self._browser = self._context = self._page = self._playwright = None
@@ -58,7 +100,7 @@ class BrowserDriver:
         self._seen_ids: set[int] = set()
         self._topic_id = None
         self._test_origin = None
-        self._headless = False
+        self._headless = headless
 
     @property
     def _origin(self):
@@ -135,31 +177,50 @@ class BrowserDriver:
         return self._origin + path
 
     def _executable(self) -> Path:
+        if self.executable_path is not None:
+            if self._is_executable(self.executable_path):
+                return self.executable_path
+            raise ReaderError("browser_missing")
+        if sys.platform.startswith("linux"):
+            names = {
+                "msedge": ("microsoft-edge", "microsoft-edge-stable"),
+                "chrome": ("google-chrome", "google-chrome-stable"),
+                "chromium": ("chromium", "chromium-browser"),
+            }[self.channel]
+            candidates = [Path(found) for name in names if (found := shutil.which(name))]
+            candidates.extend(Path(root) / name for root in ("/usr/bin", "/usr/local/bin")
+                              for name in names)
+            candidates.append(Path({
+                "msedge": "/opt/microsoft/msedge/msedge",
+                "chrome": "/opt/google/chrome/chrome",
+                "chromium": "/snap/bin/chromium",
+            }[self.channel]))
+            for candidate in candidates:
+                if self._is_executable(candidate):
+                    return candidate.absolute()
+            raise ReaderError("browser_missing")
         roots = [
             os.environ.get("PROGRAMFILES(X86)", "C:/Program Files (x86)"),
             os.environ.get("PROGRAMFILES", "C:/Program Files"),
             os.environ.get("LOCALAPPDATA", ""),
         ]
-        suffix = (
-            "Microsoft/Edge/Application/msedge.exe"
-            if self.channel == "msedge"
-            else "Google/Chrome/Application/chrome.exe"
-        )
+        suffix = {
+            "msedge": "Microsoft/Edge/Application/msedge.exe",
+            "chrome": "Google/Chrome/Application/chrome.exe",
+            "chromium": "Chromium/Application/chrome.exe",
+        }[self.channel]
         for root in roots:
             candidate = Path(root) / suffix
             if candidate.is_file():
                 return candidate
         raise ReaderError("browser_missing")
 
+    @staticmethod
+    def _is_executable(path: Path) -> bool:
+        return path.is_file() and (sys.platform == "win32" or os.access(path, os.X_OK))
+
     def _prepare_profile(self):
-        for name in ("DevToolsActivePort", ".linuxdo-reader-process"):
-            if (self.profile_dir / name).exists():
-                raise ReaderError("manual_close_required")
-        marker = self.profile_dir / ".linuxdo-reader-profile"
-        if self.profile_dir.exists() and not marker.exists() and any(self.profile_dir.iterdir()):
-            raise ReaderError("manual_close_required")
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        marker.write_text("LinuxDoReader dedicated profile\n", encoding="ascii")
+        self._profile.prepare()
 
     async def _launch(self):
         if self.is_open:
@@ -190,9 +251,7 @@ class BrowserDriver:
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            (self.profile_dir / ".linuxdo-reader-process").write_text(
-                str(self._process.pid), encoding="ascii"
-            )
+            self._profile.record_process(self._process.pid)
             port_file = self.profile_dir / "DevToolsActivePort"
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
@@ -656,8 +715,7 @@ class BrowserDriver:
             self._browser = self._context = self._page = self._playwright = None
             if process is None or process.poll() is not None:
                 if process is not None:
-                    for name in ("DevToolsActivePort", ".linuxdo-reader-process"):
-                        (self.profile_dir / name).unlink(missing_ok=True)
+                    self._profile.release_after_exit()
                 self._process = None
         if self._process is not None:
             raise ReaderError("manual_close_required")

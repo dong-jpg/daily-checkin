@@ -16,7 +16,7 @@ def built_distributions(tmp_path_factory):
     for name in ("pyproject.toml", "README.md", "uv.lock", "MANIFEST.in"):
         if (source / name).exists():
             shutil.copy2(source / name, project / name)
-    for name in ("src", "tests", "scripts", "docs"):
+    for name in ("src", "tests", "scripts", "docs", "deploy"):
         shutil.copytree(
             source / name,
             project / name,
@@ -46,6 +46,7 @@ def test_sdist_includes_documented_setup_and_test_support(built_distributions):
         "tests/fixtures/discourse.html",
         "tests/test_packaging.py",
         "docs/validation.md",
+        "deploy/systemd/linuxdo-reader-wake.service",
     }
     source = Path(__file__).resolve().parents[1]
     required.update(path.relative_to(source).as_posix() for path in (source / "docs").rglob("*.md"))

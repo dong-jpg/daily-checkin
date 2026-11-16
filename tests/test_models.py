@@ -93,7 +93,8 @@ def test_reason_errors_do_not_expose_arbitrary_exception_text():
     assert ReaderError("raw password=secret").code == "internal_error"
 
 
-def test_default_runtime_uses_local_app_data(monkeypatch, tmp_path):
+def test_windows_default_runtime_uses_local_app_data(monkeypatch, tmp_path):
+    monkeypatch.setattr("linuxdo_reader.config.sys.platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert default_data_dir() == tmp_path / "LinuxDoReader"
     assert not (tmp_path / "LinuxDoReader").exists()

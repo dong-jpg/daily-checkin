@@ -1,6 +1,8 @@
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -10,6 +12,31 @@ from linuxdo_reader.browser import BrowserDriver
 from linuxdo_reader.coordinator import Coordinator
 from linuxdo_reader.models import Identity, ReaderError, RunOptions
 from linuxdo_reader.storage import Store
+
+
+@pytest.fixture
+def browser_options(tmp_path):
+    """Use only a fresh profile; missing optional browsers are explicit skips."""
+    selected = os.environ.get("LINUXDO_TEST_BROWSER")
+    executable = os.environ.get("LINUXDO_TEST_BROWSER_EXECUTABLE")
+    channels = (selected,) if selected else (
+        ("chromium", "chrome", "msedge") if sys.platform.startswith("linux")
+        else ("msedge", "chrome", "chromium")
+    )
+    for channel in channels:
+        options = {
+            "channel": channel,
+            "executable_path": Path(executable) if executable else None,
+            "headless": True,
+        }
+        try:
+            BrowserDriver(tmp_path / "browser-detection", **options)._executable()
+        except ReaderError as error:
+            if error.code == "browser_missing" and not executable and not selected:
+                continue
+            pytest.fail(f"Invalid browser test configuration: {error.code}")
+        return options
+    pytest.skip("No installed browser for the localhost integration test: " + ", ".join(channels))
 
 
 @pytest.fixture
@@ -69,11 +96,10 @@ def local_site():
     thread.join()
 
 
-async def test_owned_browser_local_contract(tmp_path, local_site):
+async def test_owned_browser_local_contract(tmp_path, local_site, browser_options):
     origin, state = local_site
-    driver = BrowserDriver(tmp_path / "dedicated")
+    driver = BrowserDriver(tmp_path / "dedicated", **browser_options)
     driver._test_origin = origin
-    driver._headless = True
     events = []
 
     async def sink(event):
@@ -85,6 +111,9 @@ async def test_owned_browser_local_contract(tmp_path, local_site):
         assert driver.is_open
         assert f"--user-data-dir={driver.profile_dir}" in driver._process.args
         assert "--remote-debugging-port=0" in driver._process.args
+        assert "--remote-debugging-address=127.0.0.1" in driver._process.args
+        assert "--headless=new" in driver._process.args
+        assert "--no-sandbox" not in driver._process.args
         assert await driver.identity() == Identity(1, "reader")
         assert (await driver.topics(RunOptions()))[0].topic_id == 10
         assert (await driver.summary(Identity(1, "reader"), 1))["metrics"] == {
@@ -158,15 +187,53 @@ async def test_owned_browser_local_contract(tmp_path, local_site):
     assert not driver._tasks
 
 
+async def test_new_driver_recovers_profile_after_browser_process_exit(
+    tmp_path, local_site, browser_options,
+):
+    origin, _ = local_site
+    profile = tmp_path / "dedicated"
+    previous = BrowserDriver(profile, **browser_options)
+    previous._test_origin = origin
+    replacement = None
+    abandoned = False
+    try:
+        await previous.open_login()
+        owner = (profile / ".linuxdo-reader-profile").read_bytes()
+        sentinel = profile / "reader-test-sentinel"
+        sentinel.write_text("preserve profile contents", encoding="ascii")
+        # Lose the browser abruptly, then drop its CDP connection without releasing
+        # markers. A new program has no previous Popen handle or in-memory record.
+        previous._process.kill()
+        await asyncio.wait_for(asyncio.to_thread(previous._process.wait), timeout=10)
+        await previous._playwright.stop()
+        previous._playwright = None
+        abandoned = True
+        assert (profile / ".linuxdo-reader-process").is_file()
+
+        replacement = BrowserDriver(profile, **browser_options)
+        replacement._test_origin = origin
+        await replacement.open_login()
+        assert replacement.is_open
+        assert await replacement.identity() == Identity(1, "reader")
+        assert (profile / ".linuxdo-reader-profile").read_bytes() == owner
+        assert sentinel.read_text(encoding="ascii") == "preserve profile contents"
+    finally:
+        if replacement is not None:
+            await replacement.close()
+        if not abandoned:
+            await previous.close()
+    assert not (profile / ".linuxdo-reader-process").exists()
+    assert not (profile / "DevToolsActivePort").exists()
+
+
 @pytest.mark.parametrize("status,reason", [(429, "rate_limited"), (403, "forbidden")])
 async def test_delayed_restriction_after_stop_is_persisted_and_blocks_access(
-    tmp_path, local_site, status, reason
+    tmp_path, local_site, browser_options, status, reason
 ):
     origin, state = local_site
     state.update(timing=status, request_started=threading.Event(), response_gate=threading.Event())
-    driver = BrowserDriver(tmp_path / "dedicated")
+    driver = BrowserDriver(tmp_path / "dedicated", **browser_options)
     driver._test_origin = origin
-    driver._headless = True
     store = Store(tmp_path / "reader.sqlite3")
     coordinator = Coordinator(store, driver)
     try:
@@ -197,12 +264,13 @@ async def test_delayed_restriction_after_stop_is_persisted_and_blocks_access(
 
 
 @pytest.mark.parametrize("action", ["close", "shutdown"])
-async def test_header_only_429_survives_owned_browser_close(tmp_path, local_site, action):
+async def test_header_only_429_survives_owned_browser_close(
+    tmp_path, local_site, browser_options, action,
+):
     origin, state = local_site
     state.update(timing=429, retry_after="120", body=b"delayed", body_gate=threading.Event())
-    driver = BrowserDriver(tmp_path / "dedicated")
+    driver = BrowserDriver(tmp_path / "dedicated", **browser_options)
     driver._test_origin = origin
-    driver._headless = True
     store = Store(tmp_path / "reader.sqlite3")
     coordinator = Coordinator(store, driver)
     headers_received = asyncio.Event()

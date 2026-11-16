@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from uuid import uuid4
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS active_usage (day TEXT PRIMARY KEY, seconds REAL NOT 
 CREATE TABLE IF NOT EXISTS summaries (
     id INTEGER PRIMARY KEY, fetched_at REAL NOT NULL, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS triggers (
+    trigger_id TEXT PRIMARY KEY, claimed_at REAL NOT NULL
+);
 """
 _QUEUE_STATES = frozenset(("queued", "reading", "partial", "completed", "uncertain", "skipped"))
 _POST_KINDS = ("observed", "acknowledged", "uncertain")
@@ -52,6 +56,13 @@ _EVENT_FIELDS = (
     "visibility", "duration_ms",
 )
 _SHANGHAI = timezone(timedelta(hours=8))
+_TRIGGER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+
+
+def validate_trigger_id(trigger_id: str) -> None:
+    """Accept bounded activation identifiers, never arbitrary command or log text."""
+    _require(isinstance(trigger_id, str) and 1 <= len(trigger_id) <= 128
+             and _TRIGGER_ID.fullmatch(trigger_id) is not None)
 
 
 class Store:
@@ -131,6 +142,16 @@ class Store:
     def identity(self) -> Identity | None:
         with self._transaction():
             return self._bound_identity()
+
+    def register_trigger(self, trigger_id: str, now: float) -> bool:
+        """Durably claim one attempt; a failed attempt never releases its trigger."""
+        validate_trigger_id(trigger_id)
+        with self._transaction():
+            effective, _ = self._clock(now)
+            return self._db.execute(
+                "INSERT OR IGNORE INTO triggers(trigger_id, claimed_at) VALUES (?, ?)",
+                (trigger_id, effective),
+            ).rowcount == 1
 
     def create_run(self, mode: str, options: RunOptions, now: float) -> dict:
         _require(mode in ("reading", "diagnosing"))

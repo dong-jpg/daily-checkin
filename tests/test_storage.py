@@ -23,6 +23,45 @@ def bound_run(store, now=1000):
     return user, store.create_run("reading", RunOptions(), now)
 
 
+def test_activation_claim_survives_reopen_and_preserves_limits(tmp_path):
+    path = tmp_path / "reader.sqlite3"
+    store = Store(path)
+    store.restrict("rate_limited", 1000, 120)
+    store.add_active(123, 1000)
+    assert store.register_trigger("boot:original", 1000) is True
+    store.close()
+
+    reopened = Store(path)
+    try:
+        assert reopened.register_trigger("boot:original", 1001) is False
+        assert reopened.register_trigger("resume:next", 1001) is True
+        assert reopened.restriction(1001)["reason"] == "rate_limited"
+        assert reopened.active_today(1001) == 123
+        assert reopened.latest_run() is None
+    finally:
+        reopened.close()
+
+
+def test_activation_claim_is_atomic_across_connections(tmp_path):
+    path = tmp_path / "reader.sqlite3"
+    stores = [Store(path), Store(path)]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(
+                lambda store: store.register_trigger("boot:shared", 1000), stores
+            ))
+        assert sorted(claims) == [False, True]
+    finally:
+        for store in stores:
+            store.close()
+
+
+@pytest.mark.parametrize("trigger_id", ["", "x" * 129, "has space", "bad\nline", "中文", 3])
+def test_activation_identifiers_reject_unbounded_or_unsafe_text(store, trigger_id):
+    with pytest.raises(ReaderError, match="invalid_request"):
+        store.register_trigger(trigger_id, 1000)
+
+
 def test_acknowledgements_preserve_gaps_and_restart_allowance(tmp_path):
     path = tmp_path / "reader.sqlite3"
     store = Store(path)

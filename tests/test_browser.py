@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from linuxdo_reader import browser as browser_module
 from linuxdo_reader.browser import BrowserDriver
 from linuxdo_reader.models import Evidence, Identity, ReaderError, RunOptions
 from linuxdo_reader.coordinator import Coordinator
@@ -56,6 +57,53 @@ def test_default_profile_refused(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     with pytest.raises(ReaderError, match="invalid_request"):
         BrowserDriver(tmp_path / "Microsoft/Edge/User Data/Default")
+
+
+@pytest.mark.parametrize("name", ["google-chrome", "chromium", "microsoft-edge"])
+def test_linux_default_profiles_and_children_refused(monkeypatch, tmp_path, name):
+    monkeypatch.setattr(browser_module, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    for profile in (tmp_path / name, tmp_path / name / "Default"):
+        with pytest.raises(ReaderError, match="invalid_request"):
+            BrowserDriver(profile, "chromium")
+    assert not (tmp_path / name).exists()
+
+
+@pytest.mark.parametrize("channel,command", [
+    ("chrome", "google-chrome"), ("chromium", "chromium"), ("msedge", "microsoft-edge"),
+])
+def test_linux_browser_found_on_path(monkeypatch, tmp_path, channel, command):
+    executable = tmp_path / command
+    executable.write_text("placeholder", encoding="ascii")
+    executable.chmod(0o700)
+    monkeypatch.setattr(browser_module, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(browser_module.shutil, "which",
+                        lambda name: str(executable) if name == command else None)
+    driver = BrowserDriver(tmp_path / "profile", channel, headless=True)
+    assert driver._executable() == executable.resolve()
+    assert driver._headless
+    assert not driver.profile_dir.exists()
+
+
+def test_explicit_executable_is_absolute_and_does_not_fallback(monkeypatch, tmp_path):
+    with pytest.raises(ReaderError, match="invalid_request"):
+        BrowserDriver(tmp_path / "profile", executable_path="relative/browser")
+    driver = BrowserDriver(tmp_path / "profile", executable_path=tmp_path / "missing")
+    monkeypatch.setattr(browser_module.shutil, "which", Mock(side_effect=AssertionError))
+    with pytest.raises(ReaderError, match="browser_missing"):
+        driver._executable()
+    executable = tmp_path / "browser.exe"
+    executable.write_text("placeholder", encoding="ascii")
+    executable.chmod(0o700)
+    driver = BrowserDriver(tmp_path / "profile", executable_path=executable, headless=True)
+    assert driver._executable() == executable.resolve()
+    assert not driver.profile_dir.exists()
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_headless_parameter_requires_boolean(tmp_path, value):
+    with pytest.raises(ReaderError, match="invalid_request"):
+        BrowserDriver(tmp_path / "profile", headless=value)
 
 
 async def test_restriction_and_sink_generation_redacted(tmp_path):

@@ -15,11 +15,14 @@ DIAGNOSTIC_ACTIONS = frozenset(
 
 
 class Coordinator:
-    def __init__(self, store, browser, *, clock=time.time, monotonic=time.monotonic):
+    def __init__(
+        self, store, browser, *, clock=time.time, monotonic=time.monotonic, allow_recovery=True
+    ):
         self.store = store
         self.browser = browser
         self.clock = clock
         self.monotonic = monotonic
+        self._allow_recovery = allow_recovery
         self.store.interrupt_unfinished(clock())
         self._run = store.latest_run()
         self._generation = 0
@@ -39,6 +42,7 @@ class Coordinator:
         self._last_summary = summaries[-1]["fetched_at"] if summaries else None
         self._options = RunOptions()
         self._deadline_mono = 0.0
+        self._deadline_run_id = None
         self._account_at = None
         self._since_rest = 0.0
         self._observing_seconds = 0.0
@@ -50,6 +54,22 @@ class Coordinator:
         if self._run:
             self._run = self.store.run(self._run["id"])
         return self._run
+
+    async def wait_finished(self):
+        """Wait for the current task and its cleanup without cancelling either."""
+        run_id = self._run["id"] if self._run else None
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # An explicit stop can cancel a task before its coroutine starts.
+                # Cancellation of this waiter still belongs to its caller.
+                if asyncio.current_task().cancelling() or not task.cancelled():
+                    raise
+        if self._halt_task is not None:
+            await asyncio.shield(self._halt_task)
+        return self.store.run(run_id) if run_id is not None else None
 
     def status(self):
         run = self._refresh_run()
@@ -332,7 +352,12 @@ class Coordinator:
     def _activate(self, options):
         self._generation += 1
         self._options = options
-        self._deadline_mono = self.monotonic() + max(0, self._run["deadline"] - self.clock())
+        remaining = min(options.max_run_seconds, max(0, self._run["deadline"] - self.clock()))
+        deadline_mono = self.monotonic() + remaining
+        if self._deadline_run_id == self._run["id"]:
+            deadline_mono = min(deadline_mono, self._deadline_mono)
+        self._deadline_mono = deadline_mono
+        self._deadline_run_id = self._run["id"]
         self._account_at = None
         self._since_rest = self._run["active_seconds"] % options.rest_after_seconds
         self._observing_seconds = 0.0
@@ -678,7 +703,7 @@ class Coordinator:
     async def _recover(self, generation, topic):
         self._account()
         self._eligible(generation)
-        if not self.browser.process_exited():
+        if not self._allow_recovery or not self.browser.process_exited():
             await self._halt("browser_disconnected", "needs_user")
             return False
         if not self.store.consume_restart(self._run["id"]):

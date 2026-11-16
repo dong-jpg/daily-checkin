@@ -1,6 +1,58 @@
 # Validation Record
 
-Date: 2026-11-05. This record distinguishes offline behavior from actual site compatibility.
+## Cloud Adaptation — 2026-11-16
+
+Implemented on `codex/cloud-opportunistic`: Linux browser discovery and explicit executable/headless
+configuration; dedicated-profile reclamation after a proven process exit; bounded, opt-in `run-once`
+with durable trigger IDs; the optional Linux boot/resume-gap observer with its own singleton lock;
+SIGINT/SIGTERM cleanup; XDG defaults; and a packaged systemd deployment example.
+
+Regression fixes include closing the owned browser even when persistence fails during coordinator
+shutdown, marking abandoned active runs interrupted before preflight skips, keeping a monotonic
+deadline bounded across wall-clock rollback/resume, and reporting completed observer runs when
+shutdown occurs before the next poll. The automated entrypoint disables browser recovery and retains
+the existing identity, daily-budget and restriction gates.
+
+### Validation performed
+
+- Windows / Python 3.11.3: full suite **533 passed, 4 skipped in 57.54s**, including six real headless
+  Edge localhost cases. The four skips require symlink privileges unavailable to that Windows user.
+- Linux / Ubuntu 22.04.5 on WSL2, Python 3.11.18: the non-browser suite initially returned **530 passed,
+  1 failed in 43.59s**. The only failure was an older Windows-default-directory assertion without a
+  platform fixture; it now explicitly selects Windows. The affected model-test module then passed
+  **36/36 in 0.23s**. Linux browser integration separately passed **6/6 in 10.80s**, with no skips.
+  Together these runs cover all **537 distinct cases** after the correction; this is not a claim of
+  a second complete Linux-suite invocation. The corrected model module also passed 36/36 on Windows.
+- Linux used Playwright 1.65.2, Chromium 159.0.8154.6 (v1255), pytest 9.2.0 and pytest-asyncio 1.5.0,
+  installed within the declared dependency bounds. This Linux check used resolved compatible
+  versions, not a frozen recreation of `uv.lock`.
+- The Linux browser ran as UID 1000 without `--no-sandbox`. Missing NSS/NSPR runtime packages were
+  downloaded and extracted into the temporary validation directory; `LD_LIBRARY_PATH` applied only
+  to validation processes. System packages and system Python were not modified. Browser tests used
+  temporary profiles and localhost fixtures, and no browser process remained afterward.
+- `ruff check .` passed on Windows and Linux. Both JavaScript syntax checks passed. Windows
+  `uv lock --check --offline` and `git diff --check` passed.
+- CLI tests exercise the actual SIGINT/SIGTERM cancellation boundary in subprocesses, result JSON,
+  explicit opt-in, persisted duplicate-trigger skips, reading bounds and browser parameter delivery.
+  Packaging tests build both distributions from a clean copy and require the deployment template
+  in the source archive. Final wheel and source artifacts were also built with
+  `python -m build --no-isolation` after updating the deployment and validation records.
+
+The cloud instance `leshao1` was inspected read-only and remained suspended. No cloud installation,
+service activation, authenticated site run, or external controller hookup was performed. The six
+browser cases prove localhost browser/protocol behavior, not Linux.do compatibility or reading
+credit. Cloud acceptance must also verify that the actual service environment can decrypt and reuse
+the manually established login session after the personal computer disconnects.
+
+The gap observer is deliberately best effort: short suspends can be missed and wall-clock jumps can
+resemble resume. A controller with explicit machine-ready events should dispatch `run-once` using a
+stable event ID instead. Do not enable both trigger sources for the same profile. Deployment steps
+and this limitation are documented in [cloud-deployment.md](cloud-deployment.md).
+
+## Original Validation — 2026-11-05
+
+The following is the original pre-cloud-adaptation record. It distinguishes offline behavior from
+actual site compatibility.
 
 ## Final Offline Result
 
