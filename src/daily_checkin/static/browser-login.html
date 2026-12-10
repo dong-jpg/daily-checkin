@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="daily-checkin-browser-relay" content="1">
+  <title>浏览器登录助手 · Daily Checkin</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/browser-login.js" defer></script>
+</head>
+<body>
+  <div class="page-shell helper-shell">
+    <main>
+      <section class="intro" aria-labelledby="helper-title">
+        <div class="intro-copy">
+          <p class="eyebrow">BROWSER LOGIN HELPER</p>
+          <h1 id="helper-title">浏览器登录助手</h1>
+          <p class="lede">此页面由本机签到工具打开，用于在你的日常浏览器中完成授权。<br>凭证不会写入页面或服务器日志。</p>
+        </div>
+        <div class="intro-aside">
+          <div class="status-heading"><span class="small-label">中继状态</span><span id="helper-state">正在连接</span></div>
+          <p id="helper-message" role="status" aria-live="polite">正在等待登录助手扩展响应…</p>
+          <p class="small-note">若长时间无响应，请确认已安装并启用「Daily Checkin 登录助手」扩展。</p>
+        </div>
+      </section>
+      <p id="helper-error" class="notice" role="alert" hidden></p>
+    </main>
+  </div>
+</body>
+</html>

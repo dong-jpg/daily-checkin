@@ -99,6 +99,31 @@ def test_bound_identity_cannot_change_silently(store):
     assert store.get_site("test").expected_uid == "7"
 
 
+def test_delete_site_removes_config_receipts_and_cooldowns(store):
+    store.begin_attempt("test", "7", "2026-10-30", 1000)
+    store.record_result("test", "7", "2026-10-30",
+                         Observation("rate_limited", retry_after=3600), 1001)
+    store.delete_site("test")
+    assert [site.id for site in store.list_sites()] == []
+    assert store.latest_results() == {}
+    assert store.receipt("test", "7", "2026-10-30") is None
+    with pytest.raises(KeyError):
+        store.get_site("test")
+
+
+def test_delete_site_requires_known_site(store):
+    with pytest.raises(KeyError):
+        store.delete_site("missing")
+
+
+def test_delete_then_reinsert_same_origin_starts_fresh(store):
+    store.update_site("test", enabled=False)
+    store.delete_site("test")
+    store.upsert_sites([SiteConfig("test", "Test", "https://example.com")])
+    site = store.get_site("test")
+    assert site.enabled and site.version == 1 and site.expected_uid is None
+
+
 def test_import_merges_origin_preserving_known_routes(store):
     store.upsert_sites([SiteConfig("backup-test", "Imported", "https://example.com", family="anyrouter",
                                  source="backup", expected_uid="7", enabled=False)])

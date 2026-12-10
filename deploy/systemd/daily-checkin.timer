@@ -1,0 +1,12 @@
+[Unit]
+Description=daily-checkin: run after boot and every day at 10:05
+
+[Timer]
+# Three minutes after boot, so a power-on from the VPS is enough.
+OnBootSec=3min
+OnCalendar=*-*-* 10:05:00
+Persistent=false
+Unit=daily-checkin.service
+
+[Install]
+WantedBy=timers.target

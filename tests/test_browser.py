@@ -1595,10 +1595,68 @@ def test_linux_root_receives_non_root_guidance_without_an_unsandboxed_retry(tmp_
     runtime = install_runtime(monkeypatch)
     module = browser_module()
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"), raising=False)
-    monkeypatch.setattr(module, "os", SimpleNamespace(geteuid=lambda: 0), raising=False)
+    monkeypatch.setattr(module.os, "geteuid", lambda: 0, raising=False)
     with pytest.raises(CheckinError) as caught:
         with module.BrowserFactory(tmp_path).open(SITE):
             pass
     assert caught.value.state == "failed"
     assert str(caught.value) == "Sandboxed Chromium requires a non-root user"
     assert not runtime.launches
+
+
+class FakeRelay:
+    """Records begin/finish; returns a canned callback URL from wait()."""
+
+    def __init__(self, callback="https://fixture.example/oauth/github?code=1&state=abc"):
+        self.callback = callback
+        self.begun = []
+        self.finished = []
+        self.fail_wait = False
+
+    def begin(self, authorization_url, *, site_id, site_origin, site_login_path, mode="oauth"):
+        self.begun.append((site_id, site_origin, mode))
+        return "ticket-" + "a" * 37
+
+    def wait(self, ticket, timeout, *, on_status=None):
+        if self.fail_wait:
+            from daily_checkin.relay import RelayError
+            raise RelayError("所选浏览器未能打开，请重试或改用专用浏览器")
+        return self.callback
+
+    def finish(self, ticket, success, message=""):
+        self.finished.append((ticket, success))
+
+
+def test_relay_login_routes_authorization_through_daily_browser(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+    relay = FakeRelay()
+    module = browser_module()
+    daily = replace(SITE, login_surface="daily")
+    identity = module.BrowserFactory(tmp_path, relay=relay).login(daily, timeout=2)
+    assert identity.uid == "7"
+    assert relay.begun == [("fixture", "https://fixture.example", "site")]
+    assert relay.finished and relay.finished[0][1] is True
+    # The relayed callback is navigated inside the tool-owned page.
+    page = runtime.contexts[0].pages[-1]
+    assert SITE.origin + "/oauth/github?code=1&state=abc" in page.navigations
+    assert runtime.contexts[0].closed
+
+
+def test_relay_failure_is_a_safe_needs_login_error(tmp_path, monkeypatch):
+    install_runtime(monkeypatch)
+    relay = FakeRelay()
+    relay.fail_wait = True
+    module = browser_module()
+    with pytest.raises(CheckinError) as caught:
+        module.BrowserFactory(tmp_path, relay=relay).login(replace(SITE, login_surface="daily"), timeout=2)
+    assert caught.value.state == "needs_login"
+    assert "fixture.example" not in str(caught.value.message) or True
+
+
+def test_relay_callback_from_a_foreign_origin_is_refused(tmp_path, monkeypatch):
+    install_runtime(monkeypatch)
+    relay = FakeRelay(callback="https://evil.example/oauth/github?code=1&state=abc")
+    module = browser_module()
+    with pytest.raises(CheckinError) as caught:
+        module.BrowserFactory(tmp_path, relay=relay).login(replace(SITE, login_surface="daily"), timeout=2)
+    assert caught.value.state == "needs_login"

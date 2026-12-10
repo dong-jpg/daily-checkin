@@ -7,16 +7,23 @@
     refresh: get("refresh"), checkAll: get("check-all"), executeAll: get("execute-all"),
     notice: get("notice"), job: get("job-status"), connection: get("connection-status"),
     count: get("site-count"), done: get("done-count"), attention: get("attention-count"),
+    ready: get("ready-count"), uncertain: get("uncertain-count"), disabledCount: get("disabled-count"),
     visible: get("visible-count"), updated: get("last-updated"), solver: get("solver-status"),
     empty: get("empty-state"), emptyTitle: get("empty-title"), emptyText: get("empty-description"),
     dialog: get("action-dialog"), dialogTitle: get("dialog-title"),
     dialogDescription: get("dialog-description"), targets: get("dialog-targets"),
     safety: get("dialog-safety"), confirm: get("confirm-action"), cancel: get("cancel-action"),
+    viewDashboard: get("view-dashboard"), viewManage: get("view-manage"),
+    dashboardView: get("dashboard-view"), manageView: get("manage-view"),
+    manageList: get("manage-list"), manageSearch: get("manage-search"),
+    manageRefresh: get("manage-refresh"), manageVisible: get("manage-visible-count"),
+    manageEmpty: get("manage-empty-state"),
   };
   const state = {
     csrfToken: null, sites: [], solver: {}, job: {running: false},
     ready: false, loading: false, sending: false, confirmation: null,
     timer: null, pollCount: 0, pollPaused: false, lastInteraction: Date.now(),
+    collapsed: new Set(), view: "dashboard",
   };
   const POLL_DELAY = 2500;
   const MAX_JOB_POLLS = 120;
@@ -31,6 +38,16 @@
     uncertain: ["待核对", "uncertain"], unknown: ["结果未知 · 待核对", "uncertain"],
   };
   const NEEDS_HUMAN = new Set(["needs_login", "needs_verification", "identity_mismatch", "unsupported"]);
+
+  // Group order matters: the most actionable groups come first.
+  const GROUPS = [
+    {key: "attention", title: "待人工处理", hint: "需要登录、验证或核对账户"},
+    {key: "uncertain", title: "待核对", hint: "结果未知，先查询回执"},
+    {key: "ready", title: "可发起签到", hint: "已绑定且今日未确认"},
+    {key: "confirmed", title: "今日已确认", hint: "按各站配置时区"},
+    {key: "other", title: "其他站点", hint: "未查询或已跳过"},
+    {key: "disabled", title: "已停用", hint: "不参与批量签到与计划任务"},
+  ];
 
   class DisplayError extends Error {}
 
@@ -147,6 +164,26 @@
     }
   }
 
+  function groupOf(site) {
+    if (!site.enabled) return "disabled";
+    if (isUnresolved(site)) return "uncertain";
+    if (isConfirmed(site)) return "confirmed";
+    if (!site.bound || NEEDS_HUMAN.has(site.last_result?.state)) return "attention";
+    if (canExecute(site)) return "ready";
+    return "other";
+  }
+
+  function groupMatches(site, key) {
+    switch (key) {
+      case "attention": return !site.bound || NEEDS_HUMAN.has(site.last_result?.state);
+      case "uncertain": return isUnresolved(site);
+      case "ready": return canExecute(site);
+      case "confirmed": return isConfirmed(site);
+      case "disabled": return !site.enabled;
+      default: return true;
+    }
+  }
+
   function busy() {
     return state.sending || state.loading || state.job.running;
   }
@@ -154,10 +191,10 @@
   function button(site, action, text, className, handler, disabled = false) {
     const control = node("button", `button ${className}`, text);
     control.type = "button";
-    control.id = `${site.id}-${action}`;
+    control.id = site ? `${site.id}-${action}` : `${action}-group`;
     control.dataset.action = action;
     control.disabled = !state.ready || busy() || disabled;
-    control.setAttribute("aria-label", `${site.name}：${text}`);
+    control.setAttribute("aria-label", site ? `${site.name}：${text}` : text);
     control.addEventListener("click", handler);
     return control;
   }
@@ -253,7 +290,8 @@
     enabled.addEventListener("change", () => patchSite(site, {enabled: enabled.checked}));
     enabledLabel.append(enabled, node("span", "", "启用"));
     preferences.append(enabledLabel,
-      preference(site, "login_method", "登录方式", [["manual", "手动登录"], ["linuxdo", "LinuxDO"], ["github", "GitHub"]]),
+      preference(site, "login_method", "登录方式", [["manual", "手动登录"], ["linuxdo", "LinuxDO"], ["github", "GitHub"], ["rainyun-auto", "雨云密码登录"]]),
+      preference(site, "login_surface", "登录浏览器", [["dedicated", "专用浏览器"], ["daily", "日常浏览器 · 助手"]]),
       preference(site, "solver", "验证服务", [["none", "不使用"], ["solverq", "SolverQ"], ["pigeon", "Pigeon"]]));
     const actions = node("div", "site-actions");
     actions.append(
@@ -265,15 +303,102 @@
     return row;
   }
 
+  function renderGroup(group, sites) {
+    if (!sites.length) return null;
+    const collapsed = state.collapsed.has(group.key);
+    const section = node("section", "site-group");
+    section.dataset.group = group.key;
+    const header = node("div", "group-header");
+    const toggle = node("button", "group-toggle");
+    toggle.type = "button";
+    toggle.dataset.action = "collapse";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.append(node("span", "group-caret", collapsed ? "▸" : "▾"),
+      node("span", "group-title", group.title),
+      node("span", "group-count", String(sites.length)),
+      node("span", "group-hint", group.hint));
+    toggle.addEventListener("click", () => {
+      if (collapsed) state.collapsed.delete(group.key);
+      else state.collapsed.add(group.key);
+      render();
+    });
+    header.append(toggle);
+    if (group.key !== "disabled") {
+      const batchEnable = button(null, "batch-enable", "全部启用", "button-text", () => setGroupEnabled(sites, true));
+      const batchDisable = button(null, "batch-disable", "全部停用", "button-text", () => setGroupEnabled(sites, false));
+      batchEnable.setAttribute("aria-label", `${group.title}：全部启用`);
+      batchDisable.setAttribute("aria-label", `${group.title}：全部停用`);
+      header.append(batchEnable, batchDisable);
+    } else {
+      header.append(button(null, "batch-enable", "全部启用", "button-text", () => setGroupEnabled(sites, true)));
+    }
+    section.append(header);
+    if (!collapsed) section.append(...sites.map((site) => renderSite(site, state.sites.indexOf(site))));
+    return section;
+  }
+
+  function renderManageRow(site) {
+    const row = node("article", "manage-row");
+    row.dataset.siteId = site.id;
+    const identity = node("div", "manage-identity");
+    const title = node("h3", "site-name", site.name);
+    title.id = `${site.id}-manage-name`;
+    row.setAttribute("aria-labelledby", title.id);
+    identity.append(title, node("span", "site-origin", site.origin),
+      node("span", "manage-source", site.source === "builtin" ? "内置适配" : "导入站点"));
+    const meta = node("div", "manage-meta");
+    meta.append(node("span", `state-tag`, site.bound ? "已绑定" : "未绑定"));
+    meta.children[0].dataset.tone = site.bound ? "success" : "attention";
+    if (!site.enabled) meta.append(node("span", "disabled-tag", "已停用"));
+    const controls = node("div", "manage-controls");
+    const enabledLabel = node("label", "enabled-field");
+    const enabled = node("input");
+    enabled.type = "checkbox";
+    enabled.id = `${site.id}-manage-enabled`;
+    enabled.dataset.action = "enabled";
+    enabled.checked = Boolean(site.enabled);
+    enabled.disabled = !state.ready || busy();
+    enabled.setAttribute("aria-label", `${site.name}：启用，参与批量及已安装的计划任务`);
+    enabled.addEventListener("change", () => patchSite(site, {enabled: enabled.checked}));
+    enabledLabel.append(enabled, node("span", "", "启用"));
+    const remove = button(site, "delete", "删除", "button-danger", () => askDelete(site));
+    controls.append(enabledLabel, remove);
+    row.append(identity, meta, controls);
+    return row;
+  }
+
+  function renderManage() {
+    const query = ui.manageSearch.value.trim().toLocaleLowerCase();
+    const visible = state.sites.filter((site) =>
+      !query || `${site.name} ${site.origin}`.toLocaleLowerCase().includes(query));
+    ui.manageList.replaceChildren(...visible.map(renderManageRow));
+    ui.manageList.setAttribute("aria-busy", String(state.loading));
+    ui.manageVisible.textContent = state.sites.length
+      ? `显示 ${visible.length} / ${state.sites.length} 个站点` : "本地站点清单";
+    ui.manageEmpty.hidden = visible.length > 0 || state.loading || !state.ready;
+  }
+
   function render() {
     const focused = document.activeElement?.id;
+    const manageFocused = state.view === "manage";
+    ui.viewDashboard.setAttribute("aria-selected", String(state.view === "dashboard"));
+    ui.viewManage.setAttribute("aria-selected", String(state.view === "manage"));
+    ui.dashboardView.hidden = state.view !== "dashboard";
+    ui.manageView.hidden = state.view !== "manage";
     const visible = state.sites.filter(matches);
-    ui.list.replaceChildren(...visible.map((site) => renderSite(site, state.sites.indexOf(site))));
+    const grouped = new Map(GROUPS.map((group) => [group.key, []]));
+    for (const site of visible) grouped.get(groupOf(site)).push(site);
+    ui.list.replaceChildren(...GROUPS
+      .map((group) => renderGroup(group, grouped.get(group.key)))
+      .filter(Boolean));
     ui.list.setAttribute("aria-busy", String(state.loading));
     ui.count.textContent = state.ready || state.sites.length ? state.sites.length : "—";
     ui.done.textContent = state.ready || state.sites.length ? state.sites.filter(isConfirmed).length : "—";
     ui.attention.textContent = state.ready || state.sites.length
       ? state.sites.filter((site) => !site.bound || isUnresolved(site) || NEEDS_HUMAN.has(site.last_result?.state)).length : "—";
+    ui.ready.textContent = state.ready || state.sites.length ? state.sites.filter(canExecute).length : "—";
+    ui.uncertain.textContent = state.ready || state.sites.length ? state.sites.filter(isUnresolved).length : "—";
+    ui.disabledCount.textContent = state.ready || state.sites.length ? state.sites.filter((site) => !site.enabled).length : "—";
     ui.visible.textContent = state.sites.length ? `显示 ${visible.length} / ${state.sites.length} 个站点` : "本地站点清单";
     ui.empty.hidden = visible.length > 0 || state.loading || !state.ready;
     ui.emptyTitle.textContent = state.sites.length ? "没有匹配的站点" : "从本地清单开始";
@@ -287,7 +412,9 @@
       ? (state.pollPaused ? "后台任务可能仍在进行；自动刷新已暂停，请点「刷新列表」。"
         : state.job.kind === "login" ? "等待专用浏览器登录与人工处理，请勿重复操作。" : "后台正在处理站点，请勿重复提交。")
       : (state.ready ? "当前没有界面任务。查询或签到，由你发起。" : "无法确认后台状态，请检查本机服务并刷新。");
+    renderManage();
     if (focused) get(focused)?.focus({preventScroll: true});
+    if (manageFocused && state.view === "manage") return;
   }
 
   function renderSolver() {
@@ -369,7 +496,7 @@
     render();
     try {
       await api(path, {method, body});
-      showNotice(message, "info");
+      if (message) showNotice(message, "info");
       await refresh({session: false});
     } catch (error) {
       state.ready = false;
@@ -392,6 +519,23 @@
     return perform(`/api/sites/${encodeURIComponent(site.id)}`, changes, "PATCH", "站点设置已保存；此操作不会发起签到或登录。");
   }
 
+  async function setGroupEnabled(sites, next) {
+    if (!state.ready || busy()) return;
+    const targets = sites.filter((site) => site.enabled !== next);
+    if (!targets.length) return;
+    for (const site of targets) {
+      try {
+        await perform(`/api/sites/${encodeURIComponent(site.id)}`, {enabled: next}, "PATCH", null);
+      } catch (error) {
+        showNotice(`${site.name}：${error.message}`);
+        break;
+      }
+    }
+    showNotice(next
+      ? `已请求启用 ${targets.length} 个站点；仅改变参与范围，不会立即签到。`
+      : `已请求停用 ${targets.length} 个站点；已发出的签到不受影响。`, "info");
+  }
+
   function askExecute(ids = null) {
     if (!state.ready || busy()) return;
     const sites = state.sites.filter((site) => canExecute(site) && (ids === null || ids.includes(site.id)));
@@ -404,15 +548,29 @@
     ui.confirm.textContent = "确认实际签到";
     ui.dialog.showModal();
   }
-
   function askLogin(site) {
     if (!state.ready || busy()) return;
+    const daily = site.login_surface === "daily";
     state.confirmation = {kind: "login", id: site.id};
-    ui.dialogTitle.textContent = "在专用浏览器中登录";
-    ui.dialogDescription.textContent = "点击继续后，后台才会打开此工具专用的浏览器。请手动完成登录、授权、二次验证；不要登录成其他账户。";
+    ui.dialogTitle.textContent = daily ? "在日常浏览器中登录" : "在专用浏览器中登录";
+    ui.dialogDescription.textContent = daily
+      ? "点击继续后，会在你的日常浏览器中打开本机助手页。请用已有登录状态完成授权；未登录时按站点提示登录即可。"
+      : "点击继续后，后台才会打开此工具专用的浏览器。请手动完成登录、授权、二次验证；不要登录成其他账户。";
     ui.targets.replaceChildren(node("li", "", `${site.name} · ${site.origin}`));
-    ui.safety.textContent = "不会读取或复制日常 Chrome 配置。首次登录须以站点身份接口核验后绑定；已有绑定不允许换号。登录完成不等于签到完成，人工处理状态不会被隐藏。";
-    ui.confirm.textContent = "打开专用浏览器";
+    ui.safety.textContent = daily
+      ? "需先安装「Daily Checkin 登录助手」扩展（见 README）。凭证不写入页面或日志；身份核验与绑定流程与专用浏览器一致。"
+      : "不会读取或复制日常 Chrome 配置。首次登录须以站点身份接口核验后绑定；已有绑定不允许换号。登录完成不等于签到完成，人工处理状态不会被隐藏。";
+    ui.confirm.textContent = daily ? "打开日常浏览器" : "打开专用浏览器";
+    ui.dialog.showModal();
+  }
+  function askDelete(site) {
+    if (!state.ready || busy()) return;
+    state.confirmation = {kind: "delete", id: site.id};
+    ui.dialogTitle.textContent = "删除站点";
+    ui.dialogDescription.textContent = "即将从本机删除以下站点，包括它的本地回执、冷却记录和站点设置。此操作不可恢复；不会访问该网站，也不会撤销已发出的签到。";
+    ui.targets.replaceChildren(node("li", "", `${site.name} · ${site.origin}`));
+    ui.safety.textContent = "此操作不可恢复。删除全部站点后重启服务，会自动恢复 17 个内置站点；导入过的站点需重新导入。删除期间如有后台任务运行会先被拒绝。";
+    ui.confirm.textContent = "确认删除";
     ui.dialog.showModal();
   }
 
@@ -423,6 +581,14 @@
     if (!confirmation || !state.ready || busy()) return;
     if (confirmation.kind === "login") {
       await perform(`/api/sites/${encodeURIComponent(confirmation.id)}/login`, {}, "POST", "登录处理已请求。请在专用浏览器手动完成；也可随时取消并保留待处理状态。");
+    } else if (confirmation.kind === "delete") {
+      const stillPresent = state.sites.some((site) => site.id === confirmation.id);
+      if (!stillPresent) {
+        showNotice("站点已经不在本地清单中，无需删除。");
+        return;
+      }
+      await perform(`/api/sites/${encodeURIComponent(confirmation.id)}`, undefined, "DELETE",
+        "站点已删除。若为误删，可重新运行 init 或 import-backup 恢复对应元数据。");
     } else {
       const stillEligible = confirmation.ids.every((id) => state.sites.some((site) => site.id === id && canExecute(site)));
       if (!stillEligible) {
@@ -440,6 +606,22 @@
   ui.refresh.addEventListener("click", () => { ui.notice.hidden = true; return refresh(); });
   ui.checkAll.addEventListener("click", () => runSites(null, false));
   ui.executeAll.addEventListener("click", () => askExecute());
+  ui.viewDashboard.addEventListener("click", () => { state.view = "dashboard"; render(); });
+  ui.viewManage.addEventListener("click", () => { state.view = "manage"; render(); });
+  ui.manageSearch.addEventListener("input", render);
+  ui.manageRefresh.addEventListener("click", () => { ui.notice.hidden = true; return refresh(); });
+  const TILES = [["tile-all", "all"], ["tile-confirmed", "confirmed"], ["tile-ready", "ready"],
+    ["tile-attention", "attention"], ["tile-uncertain", "uncertain"], ["tile-disabled", "disabled"]];
+  for (const [id, filterValue] of TILES) {
+    const tile = get(id);
+    if (!tile) continue;
+    tile.dataset.filter = filterValue;
+    tile.addEventListener("click", () => {
+      if (tile.disabled) return;
+      ui.filter.value = ui.filter.value === filterValue ? "all" : filterValue;
+      render();
+    });
+  }
   for (const type of ["pointerdown", "keydown"]) {
     document.addEventListener(type, () => { state.lastInteraction = Date.now(); });
   }

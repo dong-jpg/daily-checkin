@@ -1,0 +1,16 @@
+[Unit]
+Description=daily-checkin: Rainyun check-in on the cloud PC
+Documentation=file:%h/daily-checkin/deploy/README.md
+# A desktop session is required for a headed browser.
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/daily-checkin
+# Credentials live here, mode 600, and never in this unit or in the repository.
+EnvironmentFile=-%h/.config/daily-checkin/rainyun.env
+Environment=DAILY_CHECKIN_BROWSER_CHANNEL=chrome
+ExecStart=/bin/sh %h/daily-checkin/scripts/cloud-run.sh checkin
+TimeoutStartSec=900
+Nice=5

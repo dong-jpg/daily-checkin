@@ -20,6 +20,7 @@ class SiteConfig:
     expected_uid: str | None = None
     enabled: bool = True
     login_method: str = "manual"
+    login_surface: str = "dedicated"
     solver: str = "none"
     source: str = "builtin"
     version: int = 1
@@ -115,8 +116,10 @@ Store(data_dir: Path) creates private SQLite. Methods:
 - list_sites() -> list[SiteConfig]; get_site(id) -> SiteConfig
 - upsert_sites(sites: list[SiteConfig]) -> int (merge by origin; preserve existing
   route knowledge and an already bound UID; reject conflicting UID)
-- update_site(id, **changes) -> SiteConfig (only enabled/login_method/solver;
-  expected_uid is set only through bind_identity; increments version)
+- update_site(id, **changes) -> SiteConfig (only enabled/login_method/login_surface/
+  solver; expected_uid is set only through bind_identity; increments version)
+- delete_site(id) -> None (removes the site row plus its receipts and cooldowns
+  in one transaction; KeyError if unknown; re-adding the same origin starts fresh)
 - bind_identity(id, uid: str) -> SiteConfig (reject existing mismatched UID)
 - receipt(site_id, uid, day) -> dict | None
 - begin_attempt(site_id, uid, day, now: float, *, expected_version: int | None = None) -> bool (atomic; refuses terminal,
@@ -143,7 +146,8 @@ Runner(store, transport_factory, solver=None, *, clock=None):
 - run(site_ids: list[str] | None = None, *, execute: bool = False,
   on_result: Callable[[RunResult], None] | None = None) -> list[RunResult]
   (optional synchronous callback, once per completed site after any receipt write
-  and context cleanup attempt; runs on the runner worker thread before the next site)
+  and context cleanup attempt; runs on the runner worker thread before the next site;
+  a site deleted mid-run yields a skipped result instead of failing the batch)
 - run_site(site_id: str, *, execute: bool = False) -> RunResult (internal lock is
   held by run; use only from run except controlled tests)
 - login(site_id: str, *, timeout: int = 300) -> Identity
@@ -163,7 +167,10 @@ or URLs may be submitted to execution endpoints. One background job at a time.
   (results includes completed sites while the batch is still running)
 - POST /api/run body {site_ids: null|list[str], execute: bool}; 202 or 409 busy.
 - POST /api/sites/{id}/login body {}; 202 or 409 busy.
-- PATCH /api/sites/{id} body only {enabled?,login_method?,solver?}; returns site.
+- PATCH /api/sites/{id} body only {enabled?,login_method?,login_surface?,solver?}; returns site.
+- DELETE /api/sites/{id} -> {deleted: id}; 404 unknown; 409 while a background
+  job runs or another process holds the execution lock. Local metadata only;
+  create_app re-seeds built-ins only when the sites table is empty at startup.
 - GET /health -> {status:"ok"}; performs no authenticated work.
 
 GET /api/sites and GET /api/job read only local state. The dashboard refreshes
@@ -172,11 +179,103 @@ limits; polling never starts further website requests.
 
 Mutations require X-Checkin-Token from /api/session and a same-origin Origin when
 present; reject cross-site Fetch Metadata and unexpected Host. Static assets at
-/, /static/app.js, /static/styles.css. No credential editing UI in this version.
+/, /static/app.js, /static/styles.css, /browser-login.html (+ /static/browser-login.js),
+and /static/browser_helper/* (a loadable unpacked MV3 extension). No credential
+editing UI in this version.
+
+## Browser Login Relay
+
+`LoginRelay(base_url, launcher, clock, sleep, browser)` in relay.py mediates an
+optional daily-browser login surface (`SiteConfig.login_surface` in
+{"dedicated","daily"}; default dedicated). begin(authorization_url, site_id=,
+site_origin=, site_login_path=, mode=) opens the user's daily browser at
+`<base_url>/browser-login.html#<one-shot ticket>`; tickets are token_urlsafe(32),
+stored only as sha256 digests, expire in 360 s, and bind a client nonce on claim.
+dispatch(action, ticket, payload) implements state/claim/callback/cancel/
+credentials with strict payload validation; wait(ticket, timeout) blocks the
+login worker until the helper reports back, then the callback is navigated inside
+the tool-owned browser page and identity verification proceeds unchanged.
+
+Helper endpoints (ticket header X-Browser-Relay-Ticket; exempt from the CSRF
+token but restricted to loopback or chrome-extension://[a-p]{32,64} origins,
+strict JSON bodies <= 32 KiB, CORS preflight with private-network allowance):
+
+- GET /api/browser-relay/state
+- POST /api/browser-relay/claim {client, helper_version}
+- POST /api/browser-relay/callback {client, callback}
+- POST /api/browser-relay/credentials {client, credentials:{uid,token,refresh_token?}}
+- POST /api/browser-relay/cancel {client}
+
+create_app(data_dir, *, runner=None, relay=None) injects the relay into the
+default BrowserFactory so `login_surface == "daily"` sites route through it.
 
 CLI: `python -m daily_checkin [--data-dir PATH] init`, `import-backup PATH`, `list`,
-`run [--site ID ...] [--execute]`, `login ID [--timeout SECONDS]`,
-`serve [--port 8769]`. Default data root is LOCALAPPDATA/DailyCheckin on Windows,
+`remove ID`, `run [--site ID ...] [--execute]`, `login ID [--timeout SECONDS]`,
+`renew [--product-type T ...] [--days N] [--threshold-days N] [--min-reserve N]
+[--blacklist ID ...] [--max-renewals N] [--execute]`, `serve [--port 8769]`. Default data root is LOCALAPPDATA/DailyCheckin on Windows,
 or XDG_DATA_HOME/daily-checkin (fallback ~/.local/share/daily-checkin) on POSIX.
 init loads built-ins, import merges backup metadata, run defaults read-only.
 Use module invocation in scripts, no global interpreter mutation.
+
+## Rainyun page family
+
+`rainyun` is the only family with no HTTP routes at all: `user_path`,
+`checkin_path` and `status_path` are empty, and the site is described by
+`page_path=/account/reward/earn` plus `login_method="rainyun-auto"`.
+
+`adapter_for(site, transport)` in adapters.py returns `RainyunAdapter`
+(rainyun.py); every other family still gets `SiteAdapter`. Runner and the
+browser's own identity check both go through it, so a page-driven family can
+never be reached through a registered request path.
+
+The DOM channel is `PageTransport` in models.py -- four closed actions, and no
+argument can be supplied by a caller:
+
+| action | effect |
+| --- | --- |
+| `open_checkin_page()` | navigates to the site's own `page_path` |
+| `read_site_state()` | `{badge,title,status}` from three fixed selectors |
+| `click_checkin()` | click the button, choose the 500-point reward, start Cap, wait for the signed marker |
+| `auto_login()` | fill the login form from the environment, start Cap, wait to leave the login page |
+
+Selectors, markers and timeouts are module constants in rainyun.py,
+rainyun_login.py and browser.py. Nothing from configuration, the UI, a backup
+import or a site record is interpolated into a page script.
+
+`BrowserTransport._guard_request` still aborts every unexpected request. A DOM
+action raises `_dom_grants` for its own duration only: the counter is consumed
+one request at a time, only for the site's own origin and only from the main
+frame. `click_checkin` allows 8, `auto_login` allows 12, and both restore the
+previous value in a `finally` block.
+
+Identity: the browser session proves the login (`read_site_state` must see the
+earn page), and `GET https://api.v2.rainyun.com/user/` with the API key proves
+the account, so `expected_uid` is the API profile id. A missing key is
+`needs_login`, never a guess.
+
+States: `already` when the badge is not 去签到 or the signed markers appear;
+`due` when the badge asks for a check-in; `success` with reward 500 and unit
+`points` only after the page itself confirms; a click without confirmation
+raises `uncertain` (ambiguous mutation, reconcile only); an unreadable page is
+`failed` before the click, and `needs_login` when the earn page is not
+authenticated. Auto login is attempted at most once per browser session; a
+Tencent slider fails closed to `needs_login` so a person logs in once.
+
+## Point renewal
+
+`renew` is a separate CLI command: it never runs inside `run` and never opens a
+browser. `rainyun_points.RainyunClient` calls `https://api.v2.rainyun.com` with
+`x-api-key` taken from `DAILY_CHECKIN_RAINYUN_API_KEY`:
+
+- GET `/user/` -> `data.Points`, `data.ID`
+- GET `/product/id_list?product_type=T`
+- GET `/product/T/ID/` -> `Data.ExpDate`, `RenewPointPrice["N"]`
+- POST `/product/point_renew` `{duration_day, product_id, product_type}`
+
+`plan_renewals` is read-only unless `execute=True`. Skips, in order: unreadable
+expiry, `days_left > threshold_days`, blacklisted id, no price for the requested
+day count, `available - cost < min_reserve`, `max_renewals` reached. Every entry
+reports `action`, `reason`, `days_left` and `points_cost`; the report carries
+`points`, `points_after`, `executed` and `errors` (the command exits 1 when
+`errors` is non-zero). Option validation happens before any request, and an
+error message never echoes the key.

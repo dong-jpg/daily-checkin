@@ -25,7 +25,7 @@ daily-checkin = "daily_checkin.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-daily_checkin = ["static/*"]
+daily_checkin = ["static/*", "static/browser_helper/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

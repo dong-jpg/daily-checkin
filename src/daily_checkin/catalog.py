@@ -32,4 +32,10 @@ def builtin_sites() -> list[SiteConfig]:
         SiteConfig("jianzhile", "Jianzhile", "https://jianzhile.vip", page_path="/budele/checkin"),
         SiteConfig("laomo", "Laomo", "https://api.2020111.xyz", page_path="/profile"),
         SiteConfig("justdowork", "JustDoWork", "https://api.justwoker.icu", page_path="/profile"),
+        # Rainyun has no check-in API; this family drives a fixed set of page
+        # actions instead, so it registers no request routes at all.
+        SiteConfig("rainyun", "雨云 RainYun", "https://app.rainyun.com", family="rainyun",
+                   login_path="/auth/login", user_path="", checkin_path="", status_path="",
+                   page_path="/account/reward/earn", login_method="rainyun-auto",
+                   timezone="Asia/Shanghai", timezone_verified=True),
     ]

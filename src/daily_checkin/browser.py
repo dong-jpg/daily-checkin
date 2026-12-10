@@ -22,7 +22,7 @@ from .models import Challenge, CheckinError, HttpResponse, Identity, SiteConfig
 
 
 _SECRET_FIELD = re.compile(r"token|secret|password|passwd|cookie|authorization|credential|api.?key", re.I)
-_FAMILIES = {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter"}
+_FAMILIES = {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun"}
 _MAX_BODY = 262144
 _HTTP_DATE = re.compile(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT")
 _PROFILE_GUARD = threading.Lock()
@@ -268,6 +268,100 @@ _FETCH = r"""async (p) => {
 }"""
 
 
+# Rainyun check-in is a page action, so these fixed scripts are the entire DOM
+# surface this tool exposes: no selector is accepted from configuration, the UI or
+# a site record, and each action is a closed list of steps.
+_RAINYUN_STATE = r"""(p) => {
+    const text = (selector) => {
+        const node = document.querySelector(selector);
+        if (!node) return null;
+        return (node.textContent || '').trim().slice(0, 200);
+    };
+    return {badge: text(p.badge), title: text(p.title), status: text(p.status)};
+}"""
+_RAINYUN_CLICK = r"""(p) => {
+    const button = document.querySelector(p.button);
+    if (!button) return {clicked: false, reason: 'missing'};
+    const badge = button.querySelector('.badge');
+    const label = badge ? (badge.textContent || '').trim() : '';
+    if (label && label !== p.unsigned) return {clicked: false, signed: true};
+    button.scrollIntoView({block: 'center'});
+    button.click();
+    return {clicked: true};
+}"""
+_RAINYUN_REWARD = r"""(p) => {
+    const options = Array.from(document.querySelectorAll(p.reward));
+    const target = options.find((node) => (node.textContent || '').includes(p.label));
+    if (!target || target.disabled) return false;
+    target.scrollIntoView({block: 'center'});
+    target.click();
+    return true;
+}"""
+_RAINYUN_CAP_CLICK = r"""(p) => {
+    const widget = document.querySelector(p.widget);
+    if (!widget) return 'absent';
+    if (!widget.shadowRoot) return 'pending';
+    const trigger = widget.shadowRoot.querySelector('.captcha-trigger');
+    if (!trigger) return 'pending';
+    if (trigger.hasAttribute('disabled')) return 'disabled';
+    trigger.click();
+    return 'clicked';
+}"""
+_RAINYUN_CAP_STATE = r"""(p) => {
+    const widget = document.querySelector(p.widget);
+    if (!widget) return 'absent';
+    if (!widget.shadowRoot) return 'pending';
+    const container = widget.shadowRoot.querySelector('.captcha');
+    if (!container) return 'absent';
+    return container.getAttribute('data-state') || 'pending';
+}"""
+_RAINYUN_LOGIN_FILL = r"""(p) => {
+    const set = (name, value) => {
+        const field = document.querySelector('input[name="' + name + '"]');
+        if (!field) return false;
+        field.focus();
+        field.value = value;
+        field.dispatchEvent(new Event('input', {bubbles: true}));
+        field.dispatchEvent(new Event('change', {bubbles: true}));
+        return true;
+    };
+    if (!set(p.account_field, p.account)) return {filled: false};
+    if (!set(p.password_field, p.password)) return {filled: false};
+    const submit = document.querySelector(p.submit);
+    if (!submit) return {filled: false};
+    submit.click();
+    return {filled: true};
+}"""
+_RAINYUN_SLIDER = "#tcaptcha_iframe_dy"
+_BROWSER_CHANNEL = "DAILY_CHECKIN_BROWSER_CHANNEL"
+_BROWSER_HEADLESS = "DAILY_CHECKIN_BROWSER_HEADLESS"
+_CHANNEL_NAME = re.compile(r"[a-z]{3,16}")
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+_RAINYUN_STATE_TIMEOUT = 15.0
+_RAINYUN_ACTION_TIMEOUT = 120.0
+_RAINYUN_SIGNED_TIMEOUT = 60.0
+_RAINYUN_LOGIN_TIMEOUT = 60.0
+_RAINYUN_CLICK_GRANTS = 8
+_RAINYUN_LOGIN_GRANTS = 12
+
+
+def browser_channel() -> str | None:
+    """An installed browser channel such as chrome, or None for the bundled one."""
+    value = os.environ.get(_BROWSER_CHANNEL, "").strip().lower()
+    return value if _CHANNEL_NAME.fullmatch(value) else None
+
+
+def browser_headless(default: bool) -> bool:
+    """Operators can only turn a headed default off for a headless-only display."""
+    value = os.environ.get(_BROWSER_HEADLESS, "").strip().lower()
+    if value in _FALSY:
+        return False
+    if value in _TRUTHY:
+        return True
+    return default
+
+
 def _origin(url: str) -> str:
     try:
         parsed = urlsplit(url)
@@ -383,6 +477,12 @@ class BrowserTransport:
         self._fresh_used = False
         self._logout_grant = False
         self._blocked_login = False
+        # A DOM action may temporarily admit a bounded number of its own site's
+        # mutations; the count is consumed per request and restored afterwards.
+        self._dom_grants = 0
+        # Auto login is attempted once per session: a failure means a person has
+        # to finish the login, never that the tool should try again.
+        self._auto_login_used = False
         # Only a site's own identity requests can populate this page-local bridge.
         scope = {"origin": self.origin, "user_path": site.user_path, "family": site.family,
                  "timezone": site.timezone, "max_body": _MAX_BODY}
@@ -473,6 +573,11 @@ class BrowserTransport:
                 if origin != self.origin and not (self._login_mode and origin in _PROVIDER_ORIGINS):
                     route.abort()
                     return
+            if (self._dom_grants > 0 and origin == self.origin
+                    and request.frame is self.page.main_frame):
+                self._dom_grants -= 1
+                route.continue_()
+                return
             if request.method not in {"GET", "HEAD", "OPTIONS"}:
                 is_login = self._login_mode and (
                     origin in _PROVIDER_ORIGINS or (
@@ -557,10 +662,10 @@ class BrowserTransport:
             raise CheckinError("needs_login", "A normal site login is required") from None
 
     def _identity(self) -> Identity:
-        from .adapters import SiteAdapter
+        from .adapters import adapter_for
 
         try:
-            identity = SiteAdapter(self.site, self).identity()
+            identity = adapter_for(self.site, self).identity()
         except CheckinError as error:
             if error.state == "uncertain":
                 raise CheckinError("unsupported", "Login identity API response was not recognized") from None
@@ -622,6 +727,189 @@ class BrowserTransport:
             )):
                 return None
         return Challenge(self.origin + path, sitekey, action or None, cdata or None)
+
+    # Rainyun reaches the page only through these four closed actions. Every
+    # selector they use is a module constant, and each admits a bounded number of
+    # its own site's mutations for the duration of the action alone.
+
+    def _rainyun_page(self) -> None:
+        if self.site.family != "rainyun":
+            raise ValueError("The page channel is only available to the rainyun family")
+        self._assert_origin()
+
+    def _rainyun_snapshot(self) -> dict:
+        from .rainyun import BADGE_SELECTOR, STATUS_SELECTOR, TITLE_SELECTOR, state_from_page
+
+        try:
+            raw = self.page.evaluate(_RAINYUN_STATE, {
+                "badge": BADGE_SELECTOR, "title": TITLE_SELECTOR, "status": STATUS_SELECTOR})
+        except Exception:
+            raise CheckinError("failed", "The site state could not be read") from None
+        return state_from_page(raw)
+
+    def open_checkin_page(self) -> None:
+        self._rainyun_page()
+        try:
+            self.page.goto(self.origin + self.site.page_path, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            raise CheckinError("failed", "The check-in page could not be opened") from None
+        self._rainyun_page()
+
+    def read_site_state(self) -> dict:
+        self._rainyun_page()
+        deadline = time.monotonic() + _RAINYUN_STATE_TIMEOUT
+        while True:
+            state = self._rainyun_snapshot()
+            if state["authenticated"] or self.page.is_closed() or time.monotonic() >= deadline:
+                return state
+            self.page.wait_for_timeout(250)
+
+    def click_checkin(self) -> dict:
+        from .rainyun import BADGE_UNSIGNED, BUTTON_SELECTOR
+
+        self._rainyun_page()
+        deadline = time.monotonic() + _RAINYUN_ACTION_TIMEOUT
+        previous_grants = self._dom_grants
+        self._dom_grants = _RAINYUN_CLICK_GRANTS
+        try:
+            try:
+                outcome = self.page.evaluate(_RAINYUN_CLICK,
+                                             {"button": BUTTON_SELECTOR, "unsigned": BADGE_UNSIGNED})
+            except Exception:
+                raise CheckinError("uncertain", "The check-in button state could not be read") from None
+            if not isinstance(outcome, dict):
+                raise CheckinError("uncertain", "The check-in button state was not recognized")
+            if outcome.get("signed") is True:
+                return {"signed": True}
+            if outcome.get("clicked") is not True:
+                raise CheckinError("unsupported", "The check-in button was not found")
+            if not self._rainyun_reward(deadline):
+                raise CheckinError("needs_verification", "The reward choice did not appear")
+            if not self._rainyun_cap(deadline):
+                raise CheckinError("needs_verification", "Human verification did not complete")
+            # The proof of work can consume most of the action budget, so the
+            # final confirmation gets its own window.
+            return {"signed": self._rainyun_signed(time.monotonic() + _RAINYUN_SIGNED_TIMEOUT)}
+        finally:
+            self._dom_grants = previous_grants
+
+    def _rainyun_reward(self, deadline: float) -> bool:
+        from .rainyun import REWARD_LABEL, REWARD_SELECTOR
+
+        while True:
+            try:
+                selected = self.page.evaluate(_RAINYUN_REWARD,
+                                              {"reward": REWARD_SELECTOR, "label": REWARD_LABEL})
+            except Exception:
+                raise CheckinError("uncertain", "The reward choice could not be selected") from None
+            if selected is True:
+                return True
+            if self.page.is_closed() or time.monotonic() >= deadline:
+                return False
+            self.page.wait_for_timeout(250)
+
+    def _rainyun_cap(self, deadline: float) -> bool:
+        from .rainyun import CAP_WIDGET
+
+        while True:
+            try:
+                status = self.page.evaluate(_RAINYUN_CAP_CLICK, {"widget": CAP_WIDGET})
+            except Exception:
+                raise CheckinError("needs_verification", "Human verification could not be started") from None
+            if status == "absent":
+                return True
+            if status == "clicked":
+                break
+            if self.page.is_closed() or time.monotonic() >= deadline:
+                return False
+            self.page.wait_for_timeout(400)
+        while True:
+            try:
+                state = self.page.evaluate(_RAINYUN_CAP_STATE, {"widget": CAP_WIDGET})
+            except Exception:
+                return False
+            if state in {"done", "absent"}:
+                return True
+            if state == "error":
+                return False
+            if self.page.is_closed() or time.monotonic() >= deadline:
+                return False
+            self.page.wait_for_timeout(400)
+
+    def _rainyun_signed(self, deadline: float) -> bool:
+        while True:
+            state = self._rainyun_snapshot()
+            if state.get("signed") is True:
+                return True
+            if self.page.is_closed() or time.monotonic() >= deadline:
+                return False
+            self.page.wait_for_timeout(250)
+
+    def auto_login(self) -> str:
+        from . import rainyun_login
+
+        self._rainyun_page()
+        if self._auto_login_used:
+            raise CheckinError("needs_verification", "Auto login was already attempted in this session")
+        self._auto_login_used = True
+        pair = rainyun_login.credentials()
+        if pair is None:
+            raise CheckinError("needs_verification", "Auto login needs credentials in the environment")
+        account, password = pair
+        previous_mode, previous_grants = self._login_mode, self._dom_grants
+        self._login_mode = True
+        self._dom_grants = _RAINYUN_LOGIN_GRANTS
+        try:
+            try:
+                self.page.goto(self.origin + self.site.login_path, wait_until="domcontentloaded", timeout=30000)
+            except Exception:
+                raise CheckinError("needs_verification", "The login page could not be opened") from None
+            try:
+                filled = self.page.evaluate(_RAINYUN_LOGIN_FILL, {
+                    "account_field": rainyun_login.ACCOUNT_FIELD,
+                    "password_field": rainyun_login.PASSWORD_FIELD,
+                    "account": account,
+                    "password": password,
+                    "submit": rainyun_login.SUBMIT_SELECTOR,
+                })
+            except Exception:
+                raise CheckinError("needs_verification", "The login form could not be filled") from None
+            if not isinstance(filled, dict) or filled.get("filled") is not True:
+                raise CheckinError("needs_verification", "The login form was not recognized")
+            if not self._rainyun_login_settle():
+                raise CheckinError("needs_verification", "The login was not confirmed")
+            return "logged_in"
+        finally:
+            self._login_mode, self._dom_grants = previous_mode, previous_grants
+
+    def _rainyun_login_settle(self) -> bool:
+        from .rainyun import CAP_WIDGET
+
+        deadline = time.monotonic() + _RAINYUN_LOGIN_TIMEOUT
+        verification = False
+        while time.monotonic() < deadline:
+            if self.page.is_closed():
+                return False
+            try:
+                slider = self.page.query_selector(_RAINYUN_SLIDER)
+            except Exception:
+                return False
+            if slider is not None:
+                raise CheckinError("needs_verification", "A slider challenge must be completed by a person")
+            if urlsplit(self.page.url).path != self.site.login_path:
+                return True
+            if not verification:
+                try:
+                    widget = self.page.query_selector(CAP_WIDGET)
+                except Exception:
+                    return False
+                if widget is not None:
+                    verification = True
+                    if not self._rainyun_cap(deadline):
+                        raise CheckinError("needs_verification", "Human verification did not complete")
+                    continue
+            self.page.wait_for_timeout(300)
+        return False
 
     def fresh_login(self, login_method: str) -> HttpResponse:
         if (self.site.family != "agentrouter" or self.site.expected_uid is None or self._fresh_used
@@ -819,9 +1107,11 @@ class BrowserFactory:
     CLI and HTTP API must never expose it as a production option.
     """
 
-    def __init__(self, data_dir: Path, *, headless: bool = True, allow_test_localhost: bool = False):
+    def __init__(self, data_dir: Path, *, headless: bool = True, allow_test_localhost: bool = False,
+                 relay=None):
         self.data_dir = Path(data_dir).expanduser().resolve()
-        self.headless = headless
+        self.relay = relay
+        self.headless = browser_headless(headless)
         self._allow_test_localhost = allow_test_localhost
 
     @contextmanager
@@ -852,10 +1142,12 @@ class BrowserFactory:
             try:
                 profile.mkdir(parents=True, exist_ok=True, mode=0o700)
                 runtime = sync_playwright().start()
+                channel = browser_channel()
                 context = runtime.chromium.launch_persistent_context(
                     str(profile), headless=headless, chromium_sandbox=True,
                     service_workers="block", accept_downloads=False,
                     args=["--disable-background-networking", "--no-first-run", "--disable-session-crashed-bubble"],
+                    **({"channel": channel} if channel else {}),
                 )
                 # Popup initial requests precede the page's popup event and are
                 # invisible to page.route(). Guard the context before new pages.
@@ -906,10 +1198,47 @@ class BrowserFactory:
     def login(self, site: SiteConfig, *, timeout: int = 300) -> Identity:
         if type(timeout) is not int or not 1 <= timeout <= 3600:
             raise ValueError("Invalid login timeout")
-        if site.login_method not in {"manual", "linuxdo", "github"}:
+        if site.login_method not in {"manual", "linuxdo", "github", "rainyun-auto"}:
             raise ValueError("Unsupported login method")
         with self._session(site, headless=False, login_mode=True) as instance:
             deadline = time.monotonic() + timeout
-            if site.login_method != "manual":
+            if site.login_method == "rainyun-auto":
+                # Password login first; a slider, a changed form or a rejected
+                # password leaves the open window for the person to finish.
+                try:
+                    instance.auto_login()
+                    instance.open_checkin_page()
+                except CheckinError:
+                    pass
+            elif site.login_method != "manual":
                 instance._select_provider(site.login_method, deadline=min(deadline, time.monotonic() + 5))
+            if self.relay is not None and site.login_surface == "daily":
+                return self._login_via_relay(site, instance, timeout, deadline)
             return instance._wait_identity(timeout, deadline=deadline)
+
+    def _login_via_relay(self, site: SiteConfig, instance, timeout: int, deadline: float) -> Identity:
+        """OAuth in the user's daily browser; the callback lands in this page.
+
+        The relay only moves the authorization URL and the provider's callback
+        URL. The code-for-session exchange, the identity check, and the binding
+        all still happen inside this tool-owned browser page.
+        """
+        from .relay import RelayError
+
+        try:
+            ticket = self.relay.begin(site.origin + site.login_path,
+                                      site_id=site.id, site_origin=site.origin,
+                                      site_login_path=site.login_path, mode="site")
+            callback = self.relay.wait(ticket, max(1, deadline - time.monotonic()))
+        except (RelayError, TimeoutError) as error:
+            raise CheckinError("needs_login", str(error)) from None
+        if not isinstance(callback, str) or not callback.startswith(site.origin):
+            raise CheckinError("needs_login", "The relayed login did not return a site callback")
+        try:
+            instance.page.goto(callback, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            raise CheckinError("needs_login", "The relayed callback could not be opened") from None
+        try:
+            return instance._wait_identity(timeout, deadline=deadline)
+        finally:
+            self.relay.finish(ticket, True, "Login relay completed")

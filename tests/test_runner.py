@@ -319,6 +319,27 @@ def test_failed_site_does_not_abort_other_sites(setup):
     assert len(runner.run(execute=True)) == 2
 
 
+def test_site_deleted_mid_run_is_skipped_not_crashed(setup):
+    store, _, runner = setup
+    store.upsert_sites([SiteConfig("second", "Second", "https://two.example", expected_uid="7")])
+
+    def delete_second():
+        store.delete_site("second")
+
+    _, scenario, _ = setup
+    scenario.on_status = delete_second
+    results = runner.run(execute=True)
+    assert [result.site_id for result in results] == ["test", "second"]
+    assert results[1].state == "skipped"
+
+
+def test_login_of_deleted_site_is_a_safe_error(setup):
+    store, _, runner = setup
+    store.delete_site("test")
+    with pytest.raises(CheckinError):
+        runner.login("test")
+
+
 def test_unconfirmed_read_does_not_manufacture_unknown_submission(setup):
     store, scenario, runner = setup
     scenario.statuses = [Observation("uncertain", day=DAY)]

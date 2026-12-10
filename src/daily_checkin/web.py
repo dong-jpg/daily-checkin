@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .catalog import builtin_sites
-from .locking import BusyError
+from .locking import BusyError, ProcessLock
 from .models import CheckinError
 from .storage import Store
 
@@ -25,7 +25,8 @@ class RunRequest(BaseModel):
 class SiteUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: StrictBool | None = None
-    login_method: Literal["manual", "linuxdo", "github"] | None = None
+    login_method: Literal["manual", "linuxdo", "github", "rainyun-auto"] | None = None
+    login_surface: Literal["dedicated", "daily"] | None = None
     solver: Literal["none", "solverq", "pigeon"] | None = None
 
 
@@ -76,17 +77,20 @@ class Worker:
         threading.Thread(target=perform, name="daily-checkin-worker", daemon=True).start()
 
 
-def create_app(data_dir: Path, *, runner=None) -> FastAPI:
+def create_app(data_dir: Path, *, runner=None, relay=None) -> FastAPI:
     from .solvers import SolverService
 
     store = Store(data_dir)
     if not store.list_sites():
         store.upsert_sites(builtin_sites())
     solver = SolverService(data_dir)
+    if relay is None:
+        from .relay import LoginRelay
+        relay = LoginRelay()
     if runner is None:
         from .browser import BrowserFactory
         from .runner import Runner
-        runner = Runner(store, BrowserFactory(data_dir), solver)
+        runner = Runner(store, BrowserFactory(data_dir, relay=relay), solver)
     worker = Worker(runner)
     token = secrets.token_urlsafe(32)
     app = FastAPI(title="Daily Checkin", docs_url=None, redoc_url=None, openapi_url=None)
@@ -94,6 +98,37 @@ def create_app(data_dir: Path, *, runner=None) -> FastAPI:
 
     @app.middleware("http")
     async def local_security(request: Request, call_next):
+        path = request.url.path
+        if path == "/browser-login.html" or path.startswith("/api/browser-relay/"):
+            # Ticket-authenticated helper surface: the extension lives in the
+            # daily browser, so the CSRF session token and same-origin Origin
+            # rules do not apply. Origin, if present, must still be loopback
+            # or an installed extension; everything else is refused.
+            origin = request.headers.get("origin") or ""
+            suffix = origin[19:] if origin.startswith("chrome-extension://") else ""
+            allowed = (
+                not origin
+                or origin.startswith("http://127.0.0.1:")
+                or origin.startswith("http://localhost:")
+                or (32 <= len(suffix) <= 64 and all(character in "abcdefghijklmnop" for character in suffix))
+            )
+            if not allowed:
+                return JSONResponse({"detail": "Relay origin is not allowed"}, status_code=403)
+            if path.startswith("/api/browser-relay/") and request.method == "OPTIONS":
+                return JSONResponse({}, status_code=204, headers={
+                    "Access-Control-Allow-Origin": origin or "*",
+                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, X-Browser-Relay-Ticket",
+                    "Access-Control-Allow-Private-Network": "true",
+                    "Vary": "Origin",
+                })
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            if origin is not None:
+                response.headers["Access-Control-Allow-Origin"] = origin
+                response.headers["Vary"] = "Origin"
+            return response
         if request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse({"detail": "Cross-site access is not allowed"}, status_code=403)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -114,8 +149,8 @@ def create_app(data_dir: Path, *, runner=None) -> FastAPI:
 
     def site_view(site, latest):
         return {key: getattr(site, key) for key in (
-            "id", "name", "origin", "family", "enabled", "login_method", "solver", "timezone",
-            "timezone_verified", "source"
+            "id", "name", "origin", "family", "enabled", "login_method", "login_surface", "solver",
+            "timezone", "timezone_verified", "source"
         )} | {"bound": site.expected_uid is not None, "last_result": latest.get(site.id)}
 
     def require_site(identifier):
@@ -164,6 +199,20 @@ def create_app(data_dir: Path, *, runner=None) -> FastAPI:
             raise HTTPException(422, "Invalid configuration update") from None
         return site_view(site, store.latest_results())
 
+    @app.delete("/api/sites/{identifier}")
+    def remove(identifier: str):
+        require_site(identifier)
+        if worker.snapshot()["running"]:
+            raise HTTPException(409, "A background job is running; try again after it finishes")
+        try:
+            # Mutually exclusive with any runner execution, including a CLI
+            # run/login in another process that this worker knows nothing about.
+            with ProcessLock(store.data_dir / "execution.lock"):
+                store.delete_site(identifier)
+        except BusyError:
+            raise HTTPException(409, "Another check-in or login process is running") from None
+        return {"deleted": identifier}
+
     assets = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=assets, check_dir=False), name="static")
 
@@ -171,6 +220,78 @@ def create_app(data_dir: Path, *, runner=None) -> FastAPI:
     def index():
         return FileResponse(assets / "index.html")
 
+    @app.get("/browser-login.html")
+    def helper_page():
+        return FileResponse(assets / "browser-login.html")
+
+    def relay_dispatch(action: str, request: Request):
+        ticket = request.headers.get("x-browser-relay-ticket", "")
+        if not ticket:
+            raise HTTPException(401, "A relay ticket is required")
+        payload = None
+        if request.method == "POST":
+            content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+            length = request.headers.get("content-length")
+            if content_type != "application/json" or not length or int(length) > 32768:
+                raise HTTPException(400, "The relay request body is not valid")
+            payload = getattr(request.state, "relay_body", None)
+        try:
+            return relay.dispatch(action, ticket, payload)
+        except ValueError:
+            raise HTTPException(400, "The relay request is invalid, processed, or expired") from None
+        except KeyError:
+            raise HTTPException(401, "The relay ticket is invalid or expired") from None
+
+    async def relay_json(request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            raise ValueError("The relay request body is not valid") from None
+        if not isinstance(payload, dict):
+            raise ValueError("The relay request body is not valid")
+        return payload
+
+    @app.get("/api/browser-relay/state")
+    def relay_state(request: Request):
+        return relay_dispatch("state", request)
+
+    @app.post("/api/browser-relay/claim")
+    async def relay_claim(request: Request):
+        try:
+            body = await relay_json(request)
+        except ValueError:
+            raise HTTPException(400, "The relay request body is not valid") from None
+        request.state.relay_body = body
+        return relay_dispatch("claim", request)
+
+    @app.post("/api/browser-relay/callback")
+    async def relay_callback(request: Request):
+        try:
+            body = await relay_json(request)
+        except ValueError:
+            raise HTTPException(400, "The relay request body is not valid") from None
+        request.state.relay_body = body
+        return relay_dispatch("callback", request)
+
+    @app.post("/api/browser-relay/credentials")
+    async def relay_credentials(request: Request):
+        try:
+            body = await relay_json(request)
+        except ValueError:
+            raise HTTPException(400, "The relay request body is not valid") from None
+        request.state.relay_body = body
+        return relay_dispatch("credentials", request)
+
+    @app.post("/api/browser-relay/cancel")
+    async def relay_cancel(request: Request):
+        try:
+            body = await relay_json(request)
+        except ValueError:
+            raise HTTPException(400, "The relay request body is not valid") from None
+        request.state.relay_body = body
+        return relay_dispatch("cancel", request)
+
     app.state.worker = worker
     app.state.store = store
+    app.state.relay = relay
     return app

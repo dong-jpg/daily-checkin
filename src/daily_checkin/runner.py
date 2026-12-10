@@ -31,8 +31,9 @@ class Runner:
     def _adapter(self, site, transport):
         if self.adapter_factory:
             return self.adapter_factory(site, transport)
-        from .adapters import SiteAdapter
-        return SiteAdapter(site, transport)
+        from .adapters import adapter_for
+
+        return adapter_for(site, transport)
 
     def run(self, site_ids=None, *, execute=False,
             on_result: Callable[[RunResult], None] | None = None) -> list[RunResult]:
@@ -44,7 +45,13 @@ class Runner:
                 self.store.get_site(identifier)
             results = []
             for identifier in identifiers:
-                result = self.run_site(identifier, execute=execute)
+                # A site deleted by another surface mid-run is skipped, not fatal:
+                # removal is a local metadata decision, never evidence about the batch.
+                try:
+                    result = self.run_site(identifier, execute=execute)
+                except KeyError:
+                    result = RunResult(identifier, "skipped",
+                                       "Site was removed during this run; no evidence was kept.")
                 results.append(result)
                 if on_result is not None:
                     on_result(result)
@@ -196,7 +203,10 @@ class Runner:
 
     def login(self, site_id, *, timeout=300) -> Identity:
         with ProcessLock(self.store.data_dir / "execution.lock"):
-            site = self.store.get_site(site_id)
+            try:
+                site = self.store.get_site(site_id)
+            except KeyError:
+                raise CheckinError("needs_login", "The site was removed; nothing was opened.") from None
             identity = self.transport_factory.login(site, timeout=timeout)
             if not isinstance(identity, Identity) or (site.expected_uid and identity.uid != site.expected_uid):
                 raise CheckinError("identity_mismatch", MESSAGES["identity_mismatch"])

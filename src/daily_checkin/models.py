@@ -18,6 +18,7 @@ class SiteConfig:
     expected_uid: str | None = None
     enabled: bool = True
     login_method: str = "manual"
+    login_surface: str = "dedicated"
     solver: str = "none"
     source: str = "builtin"
     version: int = 1
@@ -79,3 +80,19 @@ class Transport(Protocol):
     def detect_challenge(self) -> Challenge | None: ...
 
     def fresh_login(self, login_method: str) -> HttpResponse: ...
+
+
+class PageTransport(Protocol):
+    """The closed DOM channel a page-driven family uses; not every transport has it.
+
+    Each method is one fixed action with module-level selectors and timeouts, so a
+    caller can choose an action but can never supply a script or a selector.
+    """
+
+    def open_checkin_page(self) -> None: ...
+
+    def read_site_state(self) -> dict: ...
+
+    def click_checkin(self) -> dict: ...
+
+    def auto_login(self) -> str: ...

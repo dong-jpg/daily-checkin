@@ -66,11 +66,20 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
 手动打开 [http://127.0.0.1:8769](http://127.0.0.1:8769)。服务只绑定本机，不自动打开浏览器、登录或签到。
 页面首次加载、搜索、筛选、「刷新列表」只读取本地记录。记录日期可能是上一次运行，不是实时站点状态。
 
-1. 选择站点的登录方式：手动 / LinuxDO / GitHub。
-2. 点「登录 / 处理」，确认后才会打开**工具专用浏览器**，由你完成登录、OAuth 授权、2FA 和人工验证。
-3. 浏览器会话保存在专用 `browser-profile`。它不是、也不会复制日常 Chrome 的默认 profile；你可能需要在这里首次登录 LinuxDO / GitHub。
+1. 选择站点的登录方式：手动 / LinuxDO / GitHub；再选「登录浏览器」：专用浏览器（默认）或日常浏览器。
+2. 点「登录 / 处理」，确认后才会打开浏览器，由你完成登录、OAuth 授权、2FA 和人工验证。
+3. 专用浏览器会话保存在专用 `browser-profile`。它不是、也不会复制日常 Chrome 的默认 profile；你可能需要在这里首次登录 LinuxDO / GitHub。
 4. 身份接口验证通过才绑定账户。若显示账户不匹配，切回原绑定账户；不要编辑数据库来绕过检查。
 5. 先点「查状态」，确认站点和日期行为，再决定是否实际签到。登录成功不代表已签到。
+
+### 日常浏览器登录（可选，需装扩展）
+
+不想在专用浏览器里重复登录 GitHub/LinuxDO 时，把站点的「登录浏览器」切到**日常浏览器**：
+
+1. 首次使用需在你的 Edge/Chrome 中安装「Daily Checkin 登录助手」扩展：打开 `edge://extensions`（Chrome 为 `chrome://extensions`）→ 开发人员模式 → 加载解压缩的扩展 → 选择安装目录下的 `static/browser_helper` 文件夹（源码运行时为 `src/daily_checkin/static/browser_helper`）。详见该文件夹内的使用说明。
+2. 发起登录后，工具会打开你的日常浏览器访问一个本机助手页（`http://127.0.0.1:8769/browser-login.html`），扩展用你已有的 GitHub/LinuxDO 登录状态完成授权，回传导调。
+3. 换码、身份核验与绑定仍在工具的专用页面完成；扩展不申请 Cookie/历史/密码权限，每次登录一个 360 秒过期的票据。
+4. 两种登录浏览器可随时按站点切换，已绑定账户不受影响；日常浏览器方式仅影响登录环节，签到仍走工具专用机制。
 
 也可通过命令行登录；`SITE_ID` 从 `list` 输出读取：
 
@@ -104,6 +113,64 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
 
 手动、计划任务、浏览器登录共用跨进程锁；提交前持久化 pending，崩溃后仅核对，不盲目重投。
 可重试的提交前错误有次数与冷却限制，但不是无限自动重试。不要通过删库/删除回执解除保护。
+
+### 站点管理与删除
+
+界面顶部「工作台 / 站点管理」标签可切换到管理视图：紧凑列出全部站点（名称、来源、绑定状态、启用开关、删除按钮），支持按名称或域名搜索。
+删除**只移除本机数据**（站点设置、本地回执、冷却记录），不会访问该网站，也不会撤销已发出的签到；操作需在确认对话框中明确确认，不可恢复。
+
+- 后台任务（查询/签到/登录）运行期间删除会被拒绝，任务结束后重试。
+- 删除全部站点并重启服务，会自动恢复 17 个内置站点；重新运行 `init` 也可恢复内置站点；导入过的站点需重新 `import-backup`。
+- 专用浏览器 profile 中的登录会话不随站点删除清除；重新添加同一站点可能沿用旧会话。
+- 删除站点不影响已安装的计划任务（任务按当前站点清单执行）。
+
+命令行等价操作：
+
+```powershell
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir remove SITE_ID
+```
+
+未知站点退出码 2；与其他签到/登录进程冲突时退出码 3。
+
+### 雨云 Rainyun（第 18 个内置站点）
+
+雨云没有可调用的签到接口，签到靠点页面按钮，所以它是唯一走**受控页面通道**的站点：
+只暴露四个固定动作（打开签到页、读页面状态、点签到、自动登录），选择器与超时都是源码里的常量，
+配置、界面和站点记录都无法传入脚本或选择器。
+
+已有本地数据库不会自动多出这一站：升级后运行一次 `init` 即可合并进来（只合并内置站点，不覆盖已有绑定或设置）。
+
+首次配置：
+
+1. 设置 API Key（只用于核对账号身份和积分续费，不参与签到）：`DAILY_CHECKIN_RAINYUN_API_KEY`
+2. 可选：设置账号密码，让会话过期后能自动重新登录一次：
+   `DAILY_CHECKIN_RAINYUN_ACCOUNT` / `DAILY_CHECKIN_RAINYUN_PASSWORD`
+3. 手动登录一次并绑定身份（会开出有头浏览器窗口）：
+   `... -m daily_checkin --data-dir $DataDir login rainyun`
+4. 之后每天先只读核对，再显式执行：
+   `... run --site rainyun` / `... run --site rainyun --execute`
+
+判定规则与其它站点一致，不多不少：
+
+- 页面状态读不到 → `needs_login` / `uncertain`，**绝不在状态未知时点按钮**。
+- 点了按钮但页面没有确认 → `uncertain`（可能已生效），之后只核对、不重投。
+- 自动登录每个浏览器会话最多一次；检测到腾讯滑块直接失败关闭，提示手动登录一次。
+- 回执里的奖励是脚本实际领取的「500 积分」选项，不是余额差推算。
+
+### 积分续费（renew）
+
+`renew` 默认只读，只报告将要做什么：
+
+```powershell
+# 只读报告
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir renew --product-type rcs
+# 显式许可消耗积分
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir renew --product-type rcs --execute
+```
+
+按顺序判定并写明原因，任一条命中都**不会扣分**：到期时间读不到、剩余天数高于 `--threshold-days`、
+命中 `--blacklist`、该天数没有积分价格、`当前积分 − 价格 < --min-reserve`、超过 `--max-renewals`。
+API Key 只从 `DAILY_CHECKIN_RAINYUN_API_KEY` 读取。
 
 ## 4. 验证服务：默认不使用
 
@@ -185,8 +252,9 @@ HTTP 仅绑定 `127.0.0.1`，校验 Host、Origin / Fetch Metadata；POST/PATCH 
 不提供任意目标 URL 执行、凭据编辑、远程访问或遥测。静态资源、字体都从本机提供；页面默认不会访问外部站点。
 请勿使用反向代理暴露服务到互联网，也不要为了远程访问关闭这些校验。
 
-**服务器部署不是首版承诺。** 首版面向本机桌面与人工初始登录；无头服务器的 OAuth、2FA、浏览器沙箱、网络出口与长期会话仍需单独设计和验收。
-Linux 运行需要系统依赖、相应桌面/显示环境及本机安全配置；没有附带 Linux 定时或远程登录方案。
+**服务器部署仍是可选项，不是默认路径。** 面向云电脑的定时方案在 [deploy/README.md](deploy/README.md)：
+user 级 systemd timer 在开机 3 分钟后跑一次签到，VPS 侧的 `deploy/vps/rcs_power.py` 只用雨云 API 开机/关机。
+OAuth、2FA、浏览器沙箱、网络出口与长期会话仍需按实际站点逐项验收，界面始终只绑 `127.0.0.1`。
 
 ## 离线开发验证
 

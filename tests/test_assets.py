@@ -16,6 +16,13 @@ OWNED_ASSETS = [
     "src/daily_checkin/static/index.html",
     "src/daily_checkin/static/app.js",
     "src/daily_checkin/static/styles.css",
+    "src/daily_checkin/static/browser-login.html",
+    "src/daily_checkin/static/browser-login.js",
+    "src/daily_checkin/static/browser_helper/manifest.json",
+    "src/daily_checkin/static/browser_helper/background.js",
+    "src/daily_checkin/static/browser_helper/connect.js",
+    "src/daily_checkin/static/browser_helper/callback.js",
+    "src/daily_checkin/static/browser_helper/callback.html",
     "scripts/start.ps1",
     "scripts/install-task.ps1",
     "scripts/uninstall-task.ps1",
@@ -175,6 +182,12 @@ async function fetch(url, options = {}) {
     const site = sites.find(item => url === `/api/sites/${item.id}`);
     Object.assign(site, request.body); return response(site);
   }
+  if (request.method === 'DELETE' && url.startsWith('/api/sites/')) {
+    const id = url.slice('/api/sites/'.length, -0) || url.split('/').pop();
+    const index = sites.findIndex(item => url === `/api/sites/${item.id}`);
+    if (index === -1) return response({detail: 'Unknown site'}, 404);
+    sites.splice(index, 1); return response({deleted: true});
+  }
   return response({accepted: true}, 202);
 }
 function response(body, status = 200) { return {ok: status >= 200 && status < 300, status, json: async () => body}; }
@@ -185,6 +198,11 @@ function action(id, name) {
   assert.ok(found, `Missing ${name} action for ${id}`); return found;
 }
 function mutations() { return requests.filter(request => request.method !== 'GET'); }
+function manageRow(id) { return descendants(element('manage-list')).find(node => node.dataset.siteId === id); }
+function manageAction(id, name) {
+  const found = descendants(manageRow(id)).find(node => node.dataset.action === name);
+  assert.ok(found, `Missing ${name} manage action for ${id}`); return found;
+}
 async function settle() { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); }
 const context = vm.createContext({document, fetch, console, AbortController, URL, Intl, Date,
   setTimeout(fn, delay) { const id = ++timerId; timers.set(id, {fn, delay}); return id; },
@@ -279,6 +297,155 @@ def test_search_and_filter_do_not_start_work():
       assert.ok(row('waiting'));
       assert.equal(row('safe'), undefined);
       assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_sites_are_grouped_by_status_with_collapsible_headers():
+    run_ui("""
+      const groups = descendants(element('site-list')).filter(node => node.dataset.group);
+      assert.ok(groups.length >= 3, 'Status groups must exist');
+      assert.ok(groups.some(node => node.dataset.group === 'attention'),
+        'unbound site belongs to the attention group');
+      assert.ok(groups.some(node => node.dataset.group === 'uncertain'));
+      assert.ok(groups.some(node => node.dataset.group === 'ready'));
+      assert.ok(row('safe') && row('waiting') && row('unbound'));
+      const readyGroup = () => descendants(element('site-list'))
+        .find(node => node.dataset.group === 'ready');
+      const collapse = () => descendants(readyGroup())
+        .find(node => node.dataset.action === 'collapse');
+      await collapse().emit('click');
+      assert.equal(row('safe'), undefined, 'Collapsed group omits its rows');
+      assert.equal(collapse().attributes['aria-expanded'], 'false');
+      await collapse().emit('click');
+      assert.ok(row('safe'), 'Expanding restores the rows');
+      assert.equal(collapse().attributes['aria-expanded'], 'true');
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_dashboard_tiles_filter_and_toggle_back():
+    run_ui("""
+      assert.equal(element('ready-count').textContent, '1');
+      assert.equal(element('uncertain-count').textContent, '1');
+      assert.equal(element('attention-count').textContent, '2', '待处理 counts unbound plus uncertain');
+      assert.equal(element('disabled-count').textContent, '0');
+      await element('tile-uncertain').emit('click');
+      assert.ok(row('waiting'));
+      assert.equal(row('safe'), undefined);
+      assert.equal(element('status-filter').value, 'uncertain');
+      await element('tile-uncertain').emit('click');
+      assert.ok(row('safe') && row('waiting'));
+      assert.equal(element('status-filter').value, 'all');
+      assert.deepEqual(mutations(), [], 'Tile clicks never mutate');
+    """)
+
+
+def test_group_batch_buttons_patch_each_site_once_with_csrf():
+    run_ui("""
+      const groups = descendants(element('site-list')).filter(node => node.dataset.group);
+      const readyGroup = groups.find(node => node.dataset.group === 'ready');
+      const enable = descendants(readyGroup).find(node => node.dataset.action === 'batch-enable');
+      const disable = descendants(readyGroup).find(node => node.dataset.action === 'batch-disable');
+      assert.ok(enable && disable);
+      await disable.emit('click');
+      let patches = mutations().filter(request => request.method === 'PATCH');
+      assert.equal(patches.length, 1, 'Only sites whose state changes are patched');
+      assert.deepEqual(patches[0].body, {enabled: false});
+      assert.equal(patches[0].headers['X-Checkin-Token'], 'LOCAL-CSRF-ONLY');
+      await enable.emit('click');
+      patches = mutations().filter(request => request.method === 'PATCH');
+      assert.equal(patches.length, 2);
+      assert.deepEqual(patches[1].body, {enabled: true});
+      assert.ok(patches.every(request => request.url === '/api/sites/safe'));
+    """)
+
+
+def test_disabled_group_offers_only_enable():
+    run_ui("""
+      sites[0].enabled = false;
+      await element('refresh').emit('click');
+      const groups = descendants(element('site-list')).filter(node => node.dataset.group);
+      const disabledGroup = groups.find(node => node.dataset.group === 'disabled');
+      assert.ok(disabledGroup, 'Disabled sites group together');
+      const buttons = descendants(disabledGroup)
+        .filter(node => node.dataset.action === 'batch-disable');
+      assert.equal(buttons.length, 0, 'Disabled group offers enable only');
+    """)
+
+
+def test_manage_view_switch_is_read_only_and_shows_all_sites():
+    run_ui("""
+      assert.equal(element('manage-view').hidden, true);
+      await element('view-manage').emit('click');
+      assert.equal(element('manage-view').hidden, false);
+      assert.equal(element('dashboard-view').hidden, true);
+      assert.ok(manageRow('safe') && manageRow('waiting') && manageRow('unbound'));
+      assert.ok(manageRow('safe').textContent.includes('<img src=x onerror=alert(1)>'),
+        'Untrusted site text must stay escaped in the manage table');
+      await element('view-dashboard').emit('click');
+      assert.equal(element('manage-view').hidden, true);
+      assert.equal(element('dashboard-view').hidden, false);
+      assert.deepEqual(mutations(), [], 'Switching views never mutates');
+    """)
+
+
+def test_manage_search_filters_rows_without_requests():
+    run_ui("""
+      await element('view-manage').emit('click');
+      element('manage-search').value = 'waiting';
+      await element('manage-search').emit('input');
+      assert.ok(manageRow('waiting'));
+      assert.equal(manageRow('safe'), undefined);
+      assert.deepEqual(mutations(), []);
+    """)
+
+
+def test_delete_requires_confirmation_and_cancel_keeps_site():
+    run_ui("""
+      await element('view-manage').emit('click');
+      await manageAction('safe', 'delete').emit('click');
+      assert.equal(mutations().length, 0);
+      assert.equal(element('action-dialog').open, true);
+      assert.ok(element('dialog-title').textContent.includes('删除'));
+      assert.ok(element('dialog-safety').textContent.includes('不可恢复'));
+      await element('cancel-action').emit('click');
+      assert.equal(mutations().length, 0);
+      assert.ok(manageRow('safe'), 'Cancel keeps the site');
+    """)
+
+
+def test_confirmed_delete_sends_delete_with_csrf_and_refreshes():
+    run_ui("""
+      await element('view-manage').emit('click');
+      await manageAction('unbound', 'delete').emit('click');
+      await element('confirm-action').emit('click');
+      const sent = mutations().filter(request => request.method === 'DELETE');
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].url, '/api/sites/unbound');
+      assert.equal(sent[0].headers['X-Checkin-Token'], 'LOCAL-CSRF-ONLY');
+      assert.equal(manageRow('unbound'), undefined, 'Deleted site leaves the manage list');
+      assert.equal(row('unbound'), undefined, 'Deleted site leaves the dashboard too');
+    """)
+
+
+def test_delete_is_disabled_while_a_background_job_runs():
+    run_ui("""
+      await element('view-manage').emit('click');
+      job.running = true; job.kind = 'run';
+      await element('refresh').emit('click');
+      assert.equal(manageAction('safe', 'delete').disabled, true);
+      assert.equal(manageAction('safe', 'enabled').disabled, true);
+      job.running = false;
+      await element('refresh').emit('click');
+      assert.equal(manageAction('safe', 'delete').disabled, false);
+    """)
+
+
+def test_manage_view_keeps_unresolved_delete_blocked():
+    run_ui("""
+      await element('view-manage').emit('click');
+      assert.equal(manageAction('waiting', 'delete').disabled, false,
+        'Removal is a local metadata decision, allowed even for uncertain receipts');
     """)
 
 

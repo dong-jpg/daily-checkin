@@ -66,10 +66,13 @@ def validate_site(site: SiteConfig) -> None:
     for path in (site.login_path, site.user_path, site.checkin_path, site.status_path, site.page_path):
         if path:
             validate_request_path(path)
-    if site.family not in {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter"}:
+    if site.family not in {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun"}:
         raise ValueError("Unsupported site family")
-    if site.login_method not in {"manual", "linuxdo", "github"} or site.solver not in {"none", "solverq", "pigeon"}:
+    if (site.login_method not in {"manual", "linuxdo", "github", "rainyun-auto"}
+            or site.solver not in {"none", "solverq", "pigeon"}):
         raise ValueError("Unsupported site option")
+    if site.login_surface not in {"dedicated", "daily"}:
+        raise ValueError("Unsupported login surface")
     if not isinstance(site.enabled, bool) or not isinstance(site.name, str) or len(site.name) > 120:
         raise ValueError("Invalid site metadata")
     if site.expected_uid is not None and not valid_uid(site.expected_uid):

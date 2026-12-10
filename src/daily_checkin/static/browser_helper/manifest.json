@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Daily Checkin 登录助手",
+  "description": "在本机签到工具的站点登录中复用日常浏览器的 GitHub/Linux.do 登录状态。",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "storage",
+    "scripting",
+    "declarativeNetRequestWithHostAccess",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://agentrouter.org/*",
+    "https://anyrouter.top/*",
+    "https://api.2020111.xyz/*",
+    "https://api.ark717.com/*",
+    "https://api.justwoker.icu/*",
+    "https://code28.ccwu.cc/*",
+    "https://fuli.lucky0625.qzz.io/*",
+    "https://jianzhile.vip/*",
+    "https://k40.shengqainbang.cn/*",
+    "https://kktoken.cc/*",
+    "https://luckyg.131518.xyz/*",
+    "https://motomoto.lol/*",
+    "https://seekai.cc/*",
+    "https://sidrune.ai/*",
+    "https://sub.100xlabs.space/*",
+    "https://www.cun.ai/*",
+    "https://www.mofas.one/*",
+    "https://github.com/*",
+    "https://connect.linux.do/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*"],
+      "js": ["connect.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["callback.html"],
+      "matches": ["http://127.0.0.1/*"]
+    }
+  ],
+  "action": {
+    "default_title": "Daily Checkin 登录助手"
+  }
+}

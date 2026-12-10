@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from daily_checkin.models import Identity, Observation, RunResult, SiteConfig
+from daily_checkin.locking import ProcessLock
 from daily_checkin.runner import Runner
 from daily_checkin.storage import Store
 from daily_checkin.web import create_app
@@ -101,6 +102,114 @@ def test_unknown_site_rejected_before_job_creation(setup):
     client, runner, headers = setup
     assert client.post("/api/run", json={"site_ids": ["missing"], "execute": True}, headers=headers).status_code == 404
     assert runner.calls == []
+
+
+def test_delete_site_requires_csrf(setup):
+    client, runner, _ = setup
+    assert client.delete("/api/sites/test").status_code == 403
+    assert runner.calls == []
+    assert [site["id"] for site in client.get("/api/sites").json()["sites"]] == ["test"]
+
+
+def test_delete_site_removes_it_from_listings(setup):
+    client, _, headers = setup
+    assert client.delete("/api/sites/test", headers=headers).status_code == 200
+    assert client.delete("/api/sites/test", headers=headers).status_code == 404
+    assert client.get("/api/sites").json()["sites"] == []
+    assert client.patch("/api/sites/test", json={"enabled": False}, headers=headers).status_code == 404
+
+
+def test_delete_site_blocked_while_job_is_running(setup):
+    client, runner, headers = setup
+    runner.gate.clear()
+    try:
+        assert client.post("/api/run", json={}, headers=headers).status_code == 202
+        assert client.delete("/api/sites/test", headers=headers).status_code == 409
+    finally:
+        runner.gate.set()
+    assert [site["id"] for site in client.get("/api/sites").json()["sites"]] == ["test"]
+
+
+def test_delete_site_blocked_while_external_process_holds_lock(setup, tmp_path):
+    client, _, headers = setup
+    with ProcessLock(tmp_path / "execution.lock"):
+        assert client.delete("/api/sites/test", headers=headers).status_code == 409
+    assert [site["id"] for site in client.get("/api/sites").json()["sites"]] == ["test"]
+    assert client.delete("/api/sites/test", headers=headers).status_code == 200
+
+
+@pytest.fixture
+def relay_app(tmp_path):
+    from daily_checkin.relay import LoginRelay
+
+    store = Store(tmp_path)
+    store.upsert_sites([SiteConfig("test", "Test", "https://example.com", expected_uid="7")])
+    relay = LoginRelay(launcher=lambda browser, url: None, clock=lambda: 1000.0, sleep=lambda s: None)
+    from daily_checkin.web import create_app
+    app = create_app(tmp_path, runner=FakeRunner(), relay=relay)
+    with TestClient(app, base_url="http://127.0.0.1:8769") as client:
+        yield client, relay
+
+
+def test_helper_page_is_served_locally_without_csrf(relay_app):
+    client, _ = relay_app
+    response = client.get("/browser-login.html")
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+
+
+def test_relay_endpoints_exempt_from_csrf_but_require_ticket(relay_app):
+    client, relay = relay_app
+    ticket = relay.begin("https://github.com/login/oauth/authorize?client_id=x&state=abc",
+                         site_id="test", site_origin="https://example.com", site_login_path="/login")
+    headers = {"X-Browser-Relay-Ticket": ticket}
+    # No CSRF token: relay paths must still answer with a valid ticket.
+    state = client.get("/api/browser-relay/state", headers=headers)
+    assert state.status_code == 200
+    assert state.json()["status"] == "waiting_helper"
+    # A missing or bogus ticket is rejected.
+    assert client.get("/api/browser-relay/state").status_code == 401
+    assert client.get("/api/browser-relay/state",
+                      headers={"X-Browser-Relay-Ticket": "not-a-real-ticket-value!!"}).status_code in (400, 401)
+    # Claim works without CSRF but binds the client nonce.
+    claim = client.post("/api/browser-relay/claim", headers=headers,
+                        json={"client": "a" * 43, "helper_version": "1.0.0"})
+    assert claim.status_code == 200
+    assert claim.json()["authorization_url"].startswith("https://github.com/")
+    # Callback with the wrong client is rejected.
+    callback = "https://example.com/oauth/github?code=1&state=abc"
+    assert client.post("/api/browser-relay/callback", headers=headers,
+                       json={"client": "b" * 43, "callback": callback}).status_code == 400
+    assert client.post("/api/browser-relay/callback", headers=headers,
+                       json={"client": "a" * 43, "callback": callback}).status_code == 200
+    assert relay.wait(ticket, 0.05) == callback
+
+
+def test_relay_preflight_allows_extension_origin(relay_app):
+    client, _ = relay_app
+    preflight = client.options("/api/browser-relay/claim", headers={
+        "Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type, x-browser-relay-ticket",
+    })
+    assert preflight.status_code in (200, 204)
+    assert preflight.headers.get("access-control-allow-origin") == "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+    assert preflight.headers.get("access-control-allow-private-network") == "true"
+
+
+def test_relay_rejects_disallowed_origins(relay_app):
+    client, _ = relay_app
+    response = client.get("/api/browser-relay/state", headers={"Origin": "https://evil.test"})
+    assert response.status_code == 403
+
+
+def test_relay_body_is_limited_and_json(relay_app):
+    client, relay = relay_app
+    ticket = relay.begin("https://github.com/login/oauth/authorize?client_id=x&state=abc",
+                         site_id="test", site_origin="https://example.com", site_login_path="/login")
+    headers = {"X-Browser-Relay-Ticket": ticket, "Content-Type": "application/json"}
+    response = client.post("/api/browser-relay/claim", headers=headers, content=b"x" * 40000)
+    assert response.status_code == 400
 
 
 def test_solver_status_contains_presence_not_keys(setup, monkeypatch):

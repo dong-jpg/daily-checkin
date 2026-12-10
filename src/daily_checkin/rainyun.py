@@ -1,0 +1,144 @@
+"""Rainyun (雨云) check-in as a controlled DOM channel.
+
+The site exposes no check-in API: the reference implementation
+(LMTXQ/Rainyun-QingLong, MIT) clicks a button and reads a badge. This family
+therefore drives a fixed set of page actions whose selectors are module
+constants -- they are never accepted from configuration, the UI or a site record.
+"""
+
+from datetime import date
+
+from .models import CheckinError, Identity, Observation, SiteConfig
+
+# Selectors and markers, as observed by the reference implementation. The page
+# scripts take them as arguments, so a retuned selector has exactly one home.
+BUTTON_SELECTOR = "button.daily-check-in-task"
+BADGE_SELECTOR = "button.daily-check-in-task .badge"
+BADGE_UNSIGNED = "去签到"
+TITLE_SELECTOR = ".daily-check-in__title"
+SIGNED_TITLE_MARK = "今日已签到"
+STATUS_SELECTOR = ".daily-check-in__status"
+SIGNED_STATUS_MARK = "已领取"
+REWARD_SELECTOR = "button.daily-check-in__reward"
+REWARD_LABEL = "500 积分"
+CAP_WIDGET = "cap-widget"
+TCAPTCHA_FRAME = "tcaptcha_iframe_dy"
+
+#: The reward the tool claims for itself; the site offers this option in the modal.
+REWARD_POINTS = 500
+REWARD_UNIT = "points"
+
+_MESSAGES = {
+    "due": "No check-in receipt was found for this day.",
+    "already": "The site confirmed a check-in for this day.",
+    "success": "The site confirmed the check-in.",
+    "needs_login": "The site requires a verified login.",
+    "uncertain": "The site response could not establish a check-in receipt.",
+    "unsupported": "This site operation is not supported or is disabled.",
+}
+
+
+def _validate_day(day: str) -> None:
+    try:
+        if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise CheckinError("uncertain", _MESSAGES["uncertain"]) from None
+
+
+def state_from_page(raw: object) -> dict:
+    """Interpret one page snapshot; any malformed field means "unreadable"."""
+    if not isinstance(raw, dict):
+        return {"authenticated": False, "signed": None, "badge": None, "title": None, "status": None}
+    fields = {}
+    for key in ("badge", "title", "status"):
+        value = raw.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > 200):
+            return {"authenticated": False, "signed": None, "badge": None, "title": None, "status": None}
+        fields[key] = value.strip() if isinstance(value, str) else None
+    badge, title, status = fields["badge"], fields["title"], fields["status"]
+    # The button only exists on the signed-in earn page.
+    authenticated = badge is not None or title is not None or status is not None
+    signed = None
+    if authenticated:
+        signed = bool(
+            (badge is not None and badge != BADGE_UNSIGNED)
+            or SIGNED_TITLE_MARK in (title or "")
+            or SIGNED_STATUS_MARK in (status or "")
+        )
+    return {"authenticated": authenticated, "signed": signed, **fields}
+
+
+class RainyunAdapter:
+    """Identity comes from the Rainyun API key; the check-in is a page action."""
+
+    def __init__(self, site: SiteConfig, transport):
+        self.site = site
+        self.transport = transport
+
+    def _observation(self, state: str, day: str, *, reward=None) -> Observation:
+        return Observation(state, _MESSAGES[state], day, reward, REWARD_UNIT)
+
+    def _read_state(self) -> dict:
+        try:
+            state = state_from_page(self.transport.read_site_state())
+        except CheckinError:
+            raise
+        except Exception:
+            raise CheckinError("failed", "The site state could not be read") from None
+        if state["authenticated"]:
+            return state
+        # An expired session is the normal case after the cloud PC has been off.
+        # One attempt per browser session is allowed, never a retry loop.
+        if self.site.login_method == "rainyun-auto":
+            try:
+                if self.transport.auto_login() == "logged_in":
+                    self.transport.open_checkin_page()
+                    state = state_from_page(self.transport.read_site_state())
+                    if state["authenticated"]:
+                        return state
+            except Exception:
+                pass
+        raise CheckinError("needs_login", _MESSAGES["needs_login"])
+
+    def identity(self) -> Identity:
+        from .rainyun_points import RainyunError, account_id
+
+        # The browser session proves the login; the API key proves the account.
+        self._read_state()
+        try:
+            uid = account_id()
+        except RainyunError:
+            raise CheckinError("needs_login", "A Rainyun API key is required to bind this account") from None
+        if self.site.expected_uid is not None and uid != str(self.site.expected_uid):
+            raise CheckinError("identity_mismatch", "The signed-in account does not match the bound identity")
+        return Identity(uid)
+
+    def status(self, day: str) -> Observation:
+        _validate_day(day)
+        if not self.site.enabled:
+            return self._observation("unsupported", day)
+        state = self._read_state()
+        return self._observation("already" if state["signed"] else "due", day)
+
+    def submit(self, day: str, *, token: str | None = None) -> Observation:
+        _validate_day(day)
+        if not self.site.enabled:
+            return self._observation("unsupported", day)
+        if token is not None:
+            return self._observation("unsupported", day)
+        state = self._read_state()
+        if state["signed"]:
+            return self._observation("already", day)
+        try:
+            outcome = self.transport.click_checkin()
+        except CheckinError as error:
+            raise CheckinError(error.state if error.state in _MESSAGES else "uncertain",
+                               _MESSAGES.get(error.state, _MESSAGES["uncertain"])) from None
+        except Exception:
+            raise CheckinError("uncertain", _MESSAGES["uncertain"]) from None
+        if not isinstance(outcome, dict):
+            return self._observation("uncertain", day)
+        if outcome.get("signed") is True:
+            return self._observation("success", day, reward=REWARD_POINTS)
+        return self._observation("uncertain", day)

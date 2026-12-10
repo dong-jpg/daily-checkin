@@ -1,0 +1,218 @@
+from dataclasses import replace
+
+import pytest
+
+from daily_checkin.catalog import builtin_sites
+from daily_checkin.models import CheckinError, Identity
+from daily_checkin.rainyun import (
+    BADGE_UNSIGNED,
+    SIGNED_STATUS_MARK,
+    SIGNED_TITLE_MARK,
+    RainyunAdapter,
+    state_from_page,
+)
+
+DAY = "2026-12-10"
+
+SIGNED = {"badge": "已完成", "title": "今日已签到", "status": "已领取"}
+UNSIGNED = {"badge": BADGE_UNSIGNED, "title": None, "status": None}
+ANONYMOUS = {"badge": None, "title": None, "status": None}
+
+
+def rainyun_site(**changes):
+    site = next(item for item in builtin_sites() if item.id == "rainyun")
+    return replace(site, **{"expected_uid": "42", **changes})
+
+
+class Page:
+    """A stand-in for the transport's closed DOM channel."""
+
+    def __init__(self, states, *, click=None, login="logged_in"):
+        self.states = list(states)
+        self.click_result = {"signed": True} if click is None else click
+        self.login_result = login
+        self.calls = []
+
+    def open_checkin_page(self):
+        self.calls.append("open")
+
+    def read_site_state(self):
+        self.calls.append("read")
+        assert self.states, "Unexpected additional page read"
+        value = self.states.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def click_checkin(self):
+        self.calls.append("click")
+        if isinstance(self.click_result, Exception):
+            raise self.click_result
+        return self.click_result
+
+    def detect_challenge(self):
+        return None
+
+    def auto_login(self):
+        self.calls.append("login")
+        if isinstance(self.login_result, Exception):
+            raise self.login_result
+        return self.login_result
+
+
+def test_the_builtin_site_drives_the_earn_page_only():
+    site = next(item for item in builtin_sites() if item.id == "rainyun")
+    assert (site.family, site.page_path) == ("rainyun", "/account/reward/earn")
+    assert site.login_method == "rainyun-auto"
+    assert (site.user_path, site.checkin_path, site.status_path) == ("", "", "")
+
+
+def test_state_from_page_reads_the_reference_markers():
+    assert state_from_page(SIGNED)["signed"] is True
+    assert state_from_page(UNSIGNED)["signed"] is False
+    assert state_from_page({"badge": None, "title": SIGNED_TITLE_MARK, "status": None})["signed"] is True
+    assert state_from_page({"badge": None, "title": None, "status": SIGNED_STATUS_MARK})["signed"] is True
+    assert state_from_page(ANONYMOUS) == {"authenticated": False, "signed": None,
+                                          "badge": None, "title": None, "status": None}
+
+
+def test_state_from_page_rejects_unexpected_values():
+    assert state_from_page({"badge": 5, "title": None, "status": None})["authenticated"] is False
+    assert state_from_page({"badge": "x" * 201, "title": None, "status": None})["authenticated"] is False
+    assert state_from_page("nope")["authenticated"] is False
+
+
+def test_status_reports_already_from_the_badge():
+    assert RainyunAdapter(rainyun_site(), Page([SIGNED])).status(DAY).state == "already"
+
+
+def test_status_reports_due_when_the_badge_asks_for_a_check_in():
+    assert RainyunAdapter(rainyun_site(), Page([UNSIGNED])).status(DAY).state == "due"
+
+
+def test_status_rejects_an_invalid_day():
+    adapter = RainyunAdapter(rainyun_site(), Page([UNSIGNED]))
+    with pytest.raises(CheckinError) as error:
+        adapter.status("2026-13-01")
+    assert error.value.state == "uncertain"
+
+
+def test_submit_claims_the_reward_only_after_the_page_confirms_it():
+    page = Page([UNSIGNED])
+    result = RainyunAdapter(rainyun_site(), page).submit(DAY)
+    assert (result.state, result.reward, result.reward_unit) == ("success", 500, "points")
+    assert page.calls == ["read", "click"]
+
+
+def test_submit_is_uncertain_when_the_page_never_confirms():
+    page = Page([UNSIGNED], click={"signed": False})
+    result = RainyunAdapter(rainyun_site(), page).submit(DAY)
+    assert result.state == "uncertain"
+    assert result.reward is None
+
+
+def test_submit_is_uncertain_when_verification_interrupts_the_click():
+    # A click may already have happened, so this is an ambiguous mutation: the
+    # adapter raises and the runner records an unconfirmed attempt.
+    page = Page([UNSIGNED], click=CheckinError("needs_verification", "slider"))
+    with pytest.raises(CheckinError) as error:
+        RainyunAdapter(rainyun_site(), page).submit(DAY)
+    assert error.value.state == "uncertain"
+    assert page.calls == ["read", "click"]
+
+
+def test_submit_never_clicks_an_already_signed_page():
+    page = Page([SIGNED])
+    assert RainyunAdapter(rainyun_site(), page).submit(DAY).state == "already"
+    assert page.calls == ["read"]
+
+
+def test_an_expired_session_logs_in_once_and_reopens_the_page():
+    page = Page([ANONYMOUS, UNSIGNED], login="logged_in")
+    assert RainyunAdapter(rainyun_site(), page).status(DAY).state == "due"
+    assert page.calls == ["read", "login", "open", "read"]
+
+
+@pytest.mark.parametrize("login", ["needs_verification", CheckinError("needs_verification", "slider")])
+def test_a_failed_login_reports_needs_login_without_clicking(login):
+    page = Page([ANONYMOUS], login=login)
+    with pytest.raises(CheckinError) as error:
+        RainyunAdapter(rainyun_site(), page).submit(DAY)
+    assert error.value.state == "needs_login"
+    assert "click" not in page.calls
+
+
+def test_a_session_without_credentials_is_not_retried_forever():
+    page = Page([ANONYMOUS, ANONYMOUS], login="logged_in")
+    with pytest.raises(CheckinError) as error:
+        RainyunAdapter(rainyun_site(), page).status(DAY)
+    assert error.value.state == "needs_login"
+    assert page.calls == ["read", "login", "open", "read"]
+
+
+def test_identity_needs_an_api_key(monkeypatch):
+    from daily_checkin import rainyun_points
+
+    def missing():
+        raise rainyun_points.RainyunError("A Rainyun API key is required")
+
+    monkeypatch.setattr(rainyun_points, "account_id", missing)
+    with pytest.raises(CheckinError) as error:
+        RainyunAdapter(rainyun_site(), Page([UNSIGNED])).identity()
+    assert error.value.state == "needs_login"
+
+
+def test_identity_uses_the_api_account(monkeypatch):
+    from daily_checkin import rainyun_points
+
+    monkeypatch.setattr(rainyun_points, "account_id", lambda: "42")
+    assert RainyunAdapter(rainyun_site(), Page([UNSIGNED])).identity() == Identity("42")
+
+
+def test_identity_mismatch_is_refused(monkeypatch):
+    from daily_checkin import rainyun_points
+
+    monkeypatch.setattr(rainyun_points, "account_id", lambda: "99")
+    with pytest.raises(CheckinError) as error:
+        RainyunAdapter(rainyun_site(), Page([UNSIGNED])).identity()
+    assert error.value.state == "identity_mismatch"
+
+
+def test_the_runner_checks_in_end_to_end_without_a_browser(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+
+    from daily_checkin import rainyun_points
+    from daily_checkin.runner import Runner
+    from daily_checkin.storage import Store
+
+    monkeypatch.setattr(rainyun_points, "account_id", lambda: "42")
+    now = datetime(2026, 12, 10, 2, tzinfo=timezone.utc)
+    store = Store(tmp_path)
+    store.upsert_sites([rainyun_site()])
+
+    class Factory:
+        def __init__(self, page):
+            self.page = page
+
+        @contextmanager
+        def open(self, site):
+            yield self.page
+
+    read_only = Page([UNSIGNED, UNSIGNED])
+    results = Runner(store, Factory(read_only), clock=lambda: now).run(["rainyun"], execute=False)
+    assert [(item.state, item.reward) for item in results] == [("ready", None)]
+    assert "click" not in read_only.calls
+
+    executing = Page([UNSIGNED, UNSIGNED, UNSIGNED])
+    results = Runner(store, Factory(executing), clock=lambda: now).run(["rainyun"], execute=True)
+    assert [(item.state, item.reward, item.reward_unit) for item in results] == [("success", 500, "points")]
+    assert executing.calls == ["read", "read", "read", "click"]
+
+
+def test_a_read_failure_before_any_click_stays_read_only():
+    page = Page([CheckinError("failed", "page closed")])
+    with pytest.raises(CheckinError) as error:
+        RainyunAdapter(rainyun_site(), page).submit(DAY)
+    assert error.value.state == "failed"
+    assert "click" not in page.calls

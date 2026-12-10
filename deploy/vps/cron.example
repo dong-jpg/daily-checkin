@@ -1,0 +1,10 @@
+# Rainyun power window for one instance, in the VPS's local timezone.
+#
+# Replace /path/to/daily-checkin and the instance id. The API key stays in
+# ~/.config/daily-checkin/rainyun.env (mode 600), never in this file.
+#
+# The cloud PC runs its own timer three minutes after boot, so power-on at 09:55
+# leaves the check-in done well before the window closes.
+
+55 9 * * *   python3 /path/to/daily-checkin/deploy/vps/rcs_power.py start --instance 12345 --wait >> $HOME/.local/state/daily-checkin/power.log 2>&1
+0 11 * * *   python3 /path/to/daily-checkin/deploy/vps/rcs_power.py stop --instance 12345 --if-we-started-it >> $HOME/.local/state/daily-checkin/power.log 2>&1

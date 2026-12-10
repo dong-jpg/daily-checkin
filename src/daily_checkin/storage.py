@@ -264,7 +264,7 @@ class Store:
         return len(sites)
 
     def update_site(self, identifier: str, **changes) -> SiteConfig:
-        if not changes or set(changes) - {"enabled", "login_method", "solver"}:
+        if not changes or set(changes) - {"enabled", "login_method", "login_surface", "solver"}:
             raise ValueError("Unsupported configuration update")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -276,6 +276,18 @@ class Store:
             validate_site(site)
             db.execute("UPDATE sites SET config=? WHERE id=?", (json.dumps(asdict(site)), identifier))
         return site
+
+    def delete_site(self, identifier: str) -> None:
+        # Removing a site also drops its local evidence, so re-adding the same
+        # origin later starts from a clean version and attempt history.
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT id FROM sites WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                raise KeyError("Unknown site")
+            db.execute("DELETE FROM receipts WHERE site_id=?", (identifier,))
+            db.execute("DELETE FROM cooldowns WHERE site_id=?", (identifier,))
+            db.execute("DELETE FROM sites WHERE id=?", (identifier,))
 
     def bind_identity(self, identifier: str, uid: str) -> SiteConfig:
         if not valid_uid(uid):

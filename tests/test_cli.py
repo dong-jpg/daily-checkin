@@ -47,6 +47,23 @@ def test_invalid_json_does_not_echo_secret_line(tmp_path, capsys):
     assert "SECRET" not in result.out + result.err
 
 
+def test_remove_deletes_local_site_metadata_only(tmp_path, capsys):
+    data = str(tmp_path / "data")
+    assert main(["--data-dir", data, "init"]) == 0
+    assert main(["--data-dir", data, "remove", "sidrune"]) == 0
+    result = capsys.readouterr().out
+    assert '"removed": "sidrune"' in result
+    assert main(["--data-dir", data, "list"]) == 0
+    listing = capsys.readouterr().out
+    assert "sidrune" not in listing and "code28" in listing
+
+
+def test_remove_unknown_site_fails_without_inventing_results(tmp_path, capsys):
+    assert main(["--data-dir", str(tmp_path / "data"), "init"]) == 0
+    assert main(["--data-dir", str(tmp_path / "data"), "remove", "missing"]) == 2
+    assert "removed" not in capsys.readouterr().out
+
+
 def test_pythonw_missing_streams_do_not_break_uvicorn(tmp_path, monkeypatch):
     import sys
     import uvicorn
