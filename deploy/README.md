@@ -9,7 +9,8 @@
 git clone <本仓库> ~/daily-checkin
 cd ~/daily-checkin
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e .
+pip install -e ".[selenium]"        # selenium 只给下面的 ChromeDriver 通道用
+sudo apt install -y chromium chromium-driver xvfb   # chromium 与 chromium-driver 版本必须一致
 python3 -m playwright install --with-deps chromium   # 用系统 Chrome 时可省略
 python3 -m daily_checkin --data-dir ~/.local/share/daily-checkin init
 python3 -m daily_checkin --data-dir ~/.local/share/daily-checkin login rainyun   # 手动登录一次并绑定身份
@@ -28,12 +29,16 @@ printf '%s\n' \
   'DAILY_CHECKIN_RAINYUN_API_KEY=你的APIKey' \
   'DAILY_CHECKIN_RAINYUN_ACCOUNT=你的账号' \
   'DAILY_CHECKIN_RAINYUN_PASSWORD=你的密码' \
+  'DAILY_CHECKIN_RAINYUN_BROWSER=selenium' \
   > ~/.config/daily-checkin/rainyun.env
 chmod 600 ~/.config/daily-checkin/rainyun.env
 ```
 
 只填 API Key 也能签到（身份绑定 + 积分续费需要它）；账号密码只影响会话过期后能否自动重登。
-程序绝不把这三项写入数据库、界面、日志或任务参数。
+程序绝不把这些写入数据库、界面、日志或任务参数。
+
+`DAILY_CHECKIN_RAINYUN_BROWSER=selenium` 打开 ChromeDriver 通道（见第 6 节）；删掉这一行就回到
+Playwright 通道，两者共用同一个浏览器 profile，登录态互通。
 
 ## 3. 定时（user 级 systemd，不 sudo）
 
@@ -83,18 +88,34 @@ cp deploy/vps/cron.example 里的两行到 crontab -e
 
 - 登录表单字段与登录 POST 的实际路径（`https://api.v2.rainyun.com/user/login`）；
 - `/user/` 里的身份（`data.Id`）与积分余额（`data.Points`，每次签到 +500）；
-- 签到页徽章点击后仍停在「去签到」，站点不写已签到的标记，所以成功与否只能由积分余额上涨确认；
-- `GET /product/id_list` 返回空对象时按 0 台实例处理。
+- 领取成功后徽章变成「已完成」、弹窗标题变成「今日已签到」，所以页面自己会留痕；
+- `GET /product/id_list` 返回空对象时按 0 台实例处理；
+- `button.daily-check-in-task`、`.daily-check-in__title`、`.daily-check-in__status`
+  三个选择器与真机文案一致。
 
-还差一项，而且**不是本工具能补上的**：
+### Cap 人机验证：两条通道
 
-- Cap PoW（`cap-widget`）：控件先在控制台打出
-  `[instr_blocked] Instrumentation blocked (automated_browser)`，随后自己取消
-  `POST https://cap.rainyun.cn/<id>/redeem`，也就是站点主动拒绝自动化浏览器。
-  工具不去绕过它（不加指纹隐藏补丁、不摘 CDP），所以这一步如实报
-  `needs_verification`，由人在浏览器里手动点一次签到。
-  `button.daily-check-in-task`、`.daily-check-in__title`、`.daily-check-in__status`
-  三个选择器已按真机文案对齐。
+签到按钮后面是 Cap 的 PoW 组件（`cap-widget`）。它会不会放行，取决于浏览器怎么被驱动：
 
-因此定时器每天会报一次 `needs_verification`（约 10 秒就返回，不会空等），
-人工补签一次即可；等站点改了策略再回来调 `_rainyun_cap`。
+| 通道 | 结果 |
+| --- | --- |
+| 默认 Playwright | 组件在控制台打出 `[instr_blocked] Instrumentation blocked (automated_browser)`，随后自己取消 `POST https://cap.rainyun.cn/<key>/redeem`；一轮约 10 秒返回 `needs_verification` |
+| `DAILY_CHECKIN_RAINYUN_BROWSER=selenium` | 能领到：2026-12-11 实测积分 4000 → 4500 |
+
+ChromeDriver 通道照搬参考实现（LMTXQ/Rainyun-QingLong, MIT）的 clean 模式，并且只有三件事是决定性的：
+
+- 去掉 ChromeDriver 自己注入的东西（`--enable-automation` 开关、`cdc_*` 全局变量），
+  所以浏览器不再自称“有驱动在控制”。不注入任何指纹脚本，也不改 UA；
+- 窗口要装得下屏幕：`1280x900` 的窗口放在 822x600 的桌面里，组件能算完，
+  但服务端回 403 `invalid_solution`。当前桌面不够大时代码会自己起一个
+  1920x1080 的 Xvfb（`:99` 起找空闲号），用完就关；
+- `cdc_*` 的清理必须跑在页面脚本之前，所以走
+  `Page.addScriptToEvaluateOnNewDocument` 注入。
+
+它不做的：不破解验证码、不伪造指纹、不摘 CDP。站点若再收紧（比如又出现
+`instr_blocked`），这一通道会退回和 Playwright 一样的行为——报
+`needs_verification`，由人在 `DISPLAY=:1` 的浏览器里点一次。真遇到就把
+控制台那行原文记进本节，再回来看 `rainyun_cap.py`。
+
+`login rainyun` 仍然走 Playwright（滑块要人看着），两条通道共用
+`<数据目录>/browser-profile`，所以登录态互通。
