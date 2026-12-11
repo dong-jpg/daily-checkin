@@ -76,6 +76,13 @@ def test_state_from_page_reads_the_reference_markers():
                                           "badge": None, "title": None, "status": None}
 
 
+def test_state_from_page_does_not_read_a_binding_prompt_as_a_check_in():
+    state = state_from_page({"badge": "需绑定", "title": "签到前需完成绑定",
+                             "status": "签到前请先绑定手机号"})
+    assert state["authenticated"] is True
+    assert state["signed"] is False
+
+
 def test_state_from_page_rejects_unexpected_values():
     assert state_from_page({"badge": 5, "title": None, "status": None})["authenticated"] is False
     assert state_from_page({"badge": "x" * 201, "title": None, "status": None})["authenticated"] is False

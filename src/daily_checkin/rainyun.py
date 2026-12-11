@@ -15,6 +15,7 @@ from .models import CheckinError, Identity, Observation, SiteConfig
 BUTTON_SELECTOR = "button.daily-check-in-task"
 BADGE_SELECTOR = "button.daily-check-in-task .badge"
 BADGE_UNSIGNED = "去签到"
+BADGE_SIGNED_MARK = "已完成"
 TITLE_SELECTOR = ".daily-check-in__title"
 SIGNED_TITLE_MARK = "今日已签到"
 STATUS_SELECTOR = ".daily-check-in__status"
@@ -62,7 +63,7 @@ def state_from_page(raw: object) -> dict:
     signed = None
     if authenticated:
         signed = bool(
-            (badge is not None and badge != BADGE_UNSIGNED)
+            (badge is not None and BADGE_SIGNED_MARK in badge)
             or SIGNED_TITLE_MARK in (title or "")
             or SIGNED_STATUS_MARK in (status or "")
         )
