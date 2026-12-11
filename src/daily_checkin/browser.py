@@ -284,7 +284,8 @@ _RAINYUN_CLICK = r"""(p) => {
     if (!button) return {clicked: false, reason: 'missing'};
     const badge = button.querySelector('.badge');
     const label = badge ? (badge.textContent || '').trim() : '';
-    if (label && label !== p.unsigned) return {clicked: false, signed: true};
+    if (label.includes(p.signed_mark)) return {clicked: false, signed: true};
+    if (label && label !== p.unsigned) return {clicked: false, reason: 'prerequisite'};
     button.scrollIntoView({block: 'center'});
     button.click();
     return {clicked: true};
@@ -770,7 +771,7 @@ class BrowserTransport:
             self.page.wait_for_timeout(250)
 
     def click_checkin(self) -> dict:
-        from .rainyun import BADGE_UNSIGNED, BUTTON_SELECTOR
+        from .rainyun import BADGE_SIGNED_MARK, BADGE_UNSIGNED, BUTTON_SELECTOR
 
         self._rainyun_page()
         deadline = time.monotonic() + _RAINYUN_ACTION_TIMEOUT
@@ -778,8 +779,11 @@ class BrowserTransport:
         self._dom_grants = _RAINYUN_CLICK_GRANTS
         try:
             try:
-                outcome = self.page.evaluate(_RAINYUN_CLICK,
-                                             {"button": BUTTON_SELECTOR, "unsigned": BADGE_UNSIGNED})
+                outcome = self.page.evaluate(_RAINYUN_CLICK, {
+                    "button": BUTTON_SELECTOR,
+                    "unsigned": BADGE_UNSIGNED,
+                    "signed_mark": BADGE_SIGNED_MARK,
+                })
             except Exception:
                 raise CheckinError("uncertain", "The check-in button state could not be read") from None
             if not isinstance(outcome, dict):
@@ -787,6 +791,8 @@ class BrowserTransport:
             if outcome.get("signed") is True:
                 return {"signed": True}
             if outcome.get("clicked") is not True:
+                if outcome.get("reason") == "prerequisite":
+                    raise CheckinError("unsupported", "The site requires an account prerequisite first")
                 raise CheckinError("unsupported", "The check-in button was not found")
             if not self._rainyun_reward(deadline):
                 raise CheckinError("needs_verification", "The reward choice did not appear")
