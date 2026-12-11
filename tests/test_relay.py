@@ -1,5 +1,3 @@
-import threading
-
 import pytest
 
 from daily_checkin.relay import LoginRelay
