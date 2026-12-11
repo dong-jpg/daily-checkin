@@ -28,6 +28,8 @@ TCAPTCHA_FRAME = "tcaptcha_iframe_dy"
 #: The login form posts its credentials to the API origin, not to the page origin.
 API_ORIGIN = "https://api.v2.rainyun.com"
 LOGIN_POST_PATH = "/user/login"
+#: The check-in's proof of work is fetched from this third-party origin.
+CAP_ORIGIN = "https://cap.rainyun.cn"
 
 #: The reward the tool claims for itself; the site offers this option in the modal.
 REWARD_POINTS = 500

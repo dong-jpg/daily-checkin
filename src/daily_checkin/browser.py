@@ -485,6 +485,9 @@ class BrowserTransport:
         # Auto login is attempted once per session: a failure means a person has
         # to finish the login, never that the tool should try again.
         self._auto_login_used = False
+        # A check-in click needs the site's API and its proof-of-work origin;
+        # the window closes as soon as the action returns.
+        self._rainyun_action = False
         # Only a site's own identity requests can populate this page-local bridge.
         scope = {"origin": self.origin, "user_path": site.user_path, "family": site.family,
                  "timezone": site.timezone, "max_body": _MAX_BODY}
@@ -591,6 +594,10 @@ class BrowserTransport:
                     from .rainyun import API_ORIGIN, LOGIN_POST_PATH
 
                     is_login = origin == API_ORIGIN and parsed.path == LOGIN_POST_PATH
+                if not is_login and self._rainyun_action and self.site.family == "rainyun":
+                    from .rainyun import API_ORIGIN, CAP_ORIGIN
+
+                    is_login = origin in {API_ORIGIN, CAP_ORIGIN}
                 if not is_login and not self._human_verification_request(request, origin, parsed.path):
                     route.abort()
                     return
@@ -777,6 +784,7 @@ class BrowserTransport:
         deadline = time.monotonic() + _RAINYUN_ACTION_TIMEOUT
         previous_grants = self._dom_grants
         self._dom_grants = _RAINYUN_CLICK_GRANTS
+        self._rainyun_action = True
         try:
             try:
                 outcome = self.page.evaluate(_RAINYUN_CLICK, {
@@ -803,6 +811,7 @@ class BrowserTransport:
             return {"signed": self._rainyun_signed(time.monotonic() + _RAINYUN_SIGNED_TIMEOUT)}
         finally:
             self._dom_grants = previous_grants
+            self._rainyun_action = False
 
     def _rainyun_reward(self, deadline: float) -> bool:
         from .rainyun import REWARD_LABEL, REWARD_SELECTOR
