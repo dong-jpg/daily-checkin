@@ -1,0 +1,34 @@
+# Installation example, not automatically installed or enabled.
+# Create the non-root linuxdo-reader user, install the project/venv under
+# /opt/linuxdo-reader and give that user ownership of /data/linuxdo-reader.
+# First log in and bind the account in a headed browser with this same user
+# and /data/linuxdo-reader profile; then close that browser before enabling.
+# This observer never calls a cloud API or holds an activity lease. Resume
+# detection uses sampling gaps, so short pauses can be missed and clock jumps
+# or a heavily stalled process can be mistaken for a resume.
+# A separate wake.lock permits only one observer for this data directory.
+# If a controller already supplies stable machine-ready trigger IDs, use its
+# asynchronous run-once hook instead of enabling this best-effort observer.
+# Reader work is disposable: other tasks may suspend the VM at any time.
+[Unit]
+Description=Opportunistic LinuxDo reader boot and resume observer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linuxdo-reader
+Group=linuxdo-reader
+WorkingDirectory=/opt/linuxdo-reader
+ExecStart=/opt/linuxdo-reader/.venv/bin/linuxdo-reader --data-dir /data/linuxdo-reader watch-wake --enabled --browser chromium --headless --max-run-seconds 300
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

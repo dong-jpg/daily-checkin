@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local Discourse contract fixture</title>
+<script id="data-preloaded" type="application/json">{"currentUser":"{\"id\":1,\"username\":\"reader\"}"}</script>
+<style>body { margin: 0; } article { height: 180px; } .cloaked { display:none; }</style>
+<div class="post-stream">
+  <div class="topic-post" data-post-number="1">
+    <article class="onscreen-post" data-topic-id="10" data-post-id="101">
+      <div class="topic-meta-data"><div class="post-infos"><span class="read-state"></span></div></div>
+      First post <div class="reply"><span class="read-state read"></span></div>
+    </article>
+  </div>
+  <div class="topic-post" data-post-number="2">
+    <article class="onscreen-post" data-topic-id="10" data-post-id="102">
+      <div class="topic-meta-data"><div class="post-infos"><span class="read-state read"></span></div></div>
+      Second post
+    </article>
+  </div>
+  <div class="topic-post cloaked" data-post-number="99"></div>
+</div>
+<button id="timing" onclick="fetch('/topics/timings', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:'topic_id=10&topic_time=100&timings%5B1%5D=100'}).then(response => response.text())">Ordinary fixture timing</button>
