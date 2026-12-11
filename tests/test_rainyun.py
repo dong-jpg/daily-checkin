@@ -132,14 +132,25 @@ def test_submit_is_uncertain_when_the_page_never_confirms():
     assert result.reward is None
 
 
-def test_submit_is_uncertain_when_verification_interrupts_the_click():
-    # A click may already have happened, so this is an ambiguous mutation: the
-    # adapter raises and the runner records an unconfirmed attempt.
+def test_submit_reports_needs_verification_when_the_site_refuses_the_challenge():
+    # A refused challenge is not a failed check-in: the adapter says so plainly
+    # instead of guessing, and the balance shows nothing was claimed.
     page = Page([UNSIGNED], click=CheckinError("needs_verification", "slider"))
-    with pytest.raises(CheckinError) as error:
-        RainyunAdapter(rainyun_site(), page).submit(DAY)
-    assert error.value.state == "uncertain"
+    adapter = RainyunAdapter(rainyun_site(), page)
+    adapter._points = lambda: 4000
+    result = adapter.submit(DAY)
+    assert (result.state, result.reward) == ("needs_verification", None)
+    assert result.message == "The site demands a human verification step that this tool will not bypass."
     assert page.calls == ["read", "click"]
+
+
+def test_a_refused_challenge_still_counts_when_the_points_rose():
+    page = Page([UNSIGNED], click=CheckinError("needs_verification", "slider"))
+    adapter = RainyunAdapter(rainyun_site(), page)
+    balances = iter([4000, 4500])
+    adapter._points = lambda: next(balances)
+    result = adapter.submit(DAY)
+    assert (result.state, result.reward) == ("success", 500)
 
 
 def test_submit_never_clicks_an_already_signed_page():

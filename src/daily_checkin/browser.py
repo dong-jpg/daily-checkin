@@ -343,6 +343,9 @@ _RAINYUN_STATE_TIMEOUT = 15.0
 _RAINYUN_ACTION_TIMEOUT = 120.0
 _RAINYUN_SIGNED_TIMEOUT = 60.0
 _RAINYUN_CAP_MOUNT_TIMEOUT = 15.0
+#: The Cap widget names its reason before it cancels a challenge it will not
+#: solve, so these marks mean the site wants a person rather than a longer wait.
+_RAINYUN_BLOCK_MARKS = ("instr_blocked", "automated_browser")
 _RAINYUN_LOGIN_TIMEOUT = 60.0
 _RAINYUN_FORM_TIMEOUT = 15.0
 _RAINYUN_CLICK_GRANTS = 8
@@ -832,35 +835,58 @@ class BrowserTransport:
     def _rainyun_cap(self, deadline: float) -> bool:
         from .rainyun import CAP_WIDGET
 
+        # Cap states its own reason on the console before it cancels a challenge
+        # it will not solve, and that console line is the only such statement.
+        refused = []
+
+        def on_console(message):
+            text = getattr(message, "text", None)
+            if isinstance(text, str) and any(mark in text for mark in _RAINYUN_BLOCK_MARKS):
+                refused.append(text[:200])
+
+        def reject_if_blocked() -> None:
+            if refused:
+                raise CheckinError("needs_verification",
+                                   "The site refused automated verification of its challenge")
+
         # The widget mounts a few seconds after the reward is picked, so absence
         # only means "no verification needed" once that grace period has passed.
         mount_deadline = min(deadline, time.monotonic() + _RAINYUN_CAP_MOUNT_TIMEOUT)
-        while True:
-            try:
-                status = self.page.evaluate(_RAINYUN_CAP_CLICK, {"widget": CAP_WIDGET})
-            except Exception:
-                raise CheckinError("needs_verification", "Human verification could not be started") from None
-            if status == "clicked":
-                break
-            if self.page.is_closed():
-                return False
-            if status == "absent" and time.monotonic() >= mount_deadline:
-                return True
-            if time.monotonic() >= deadline:
-                return False
-            self.page.wait_for_timeout(400)
-        while True:
-            try:
-                state = self.page.evaluate(_RAINYUN_CAP_STATE, {"widget": CAP_WIDGET})
-            except Exception:
-                return False
-            if state in {"done", "absent"}:
-                return True
-            if state == "error":
-                return False
-            if self.page.is_closed() or time.monotonic() >= deadline:
-                return False
-            self.page.wait_for_timeout(400)
+        self.page.on("console", on_console)
+        try:
+            while True:
+                try:
+                    status = self.page.evaluate(_RAINYUN_CAP_CLICK, {"widget": CAP_WIDGET})
+                except Exception:
+                    raise CheckinError("needs_verification", "Human verification could not be started") from None
+                if status == "clicked":
+                    break
+                if self.page.is_closed():
+                    reject_if_blocked()
+                    return False
+                if status == "absent" and time.monotonic() >= mount_deadline:
+                    reject_if_blocked()
+                    return True
+                if time.monotonic() >= deadline:
+                    reject_if_blocked()
+                    return False
+                self.page.wait_for_timeout(400)
+            while True:
+                try:
+                    state = self.page.evaluate(_RAINYUN_CAP_STATE, {"widget": CAP_WIDGET})
+                except Exception:
+                    reject_if_blocked()
+                    return False
+                if state in {"done", "absent"}:
+                    reject_if_blocked()
+                    return True
+                if state == "error" or self.page.is_closed() or time.monotonic() >= deadline:
+                    reject_if_blocked()
+                    return False
+                self.page.wait_for_timeout(400)
+        finally:
+            with suppress(Exception):
+                self.page.remove_listener("console", on_console)
 
     def _rainyun_signed(self, deadline: float) -> bool:
         while True:

@@ -40,6 +40,7 @@ _MESSAGES = {
     "already": "The site confirmed a check-in for this day.",
     "success": "The site confirmed the check-in.",
     "needs_login": "The site requires a verified login.",
+    "needs_verification": "The site demands a human verification step that this tool will not bypass.",
     "uncertain": "The site response could not establish a check-in receipt.",
     "unsupported": "This site operation is not supported or is disabled.",
 }
@@ -152,8 +153,15 @@ class RainyunAdapter:
         try:
             outcome = self.transport.click_checkin()
         except CheckinError as error:
-            raise CheckinError(error.state if error.state in _MESSAGES else "uncertain",
-                               _MESSAGES.get(error.state, _MESSAGES["uncertain"])) from None
+            state = error.state if error.state in _MESSAGES else "uncertain"
+            if state == "needs_verification":
+                # A refused verification can still follow a real claim, so the
+                # point balance is read before a person is asked to step in.
+                claimed = self._points()
+                if balance is not None and claimed is not None and claimed > balance:
+                    return self._observation("success", day, reward=claimed - balance)
+                return self._observation("needs_verification", day)
+            raise CheckinError(state, _MESSAGES[state]) from None
         except Exception:
             raise CheckinError("uncertain", _MESSAGES["uncertain"]) from None
         if not isinstance(outcome, dict):
