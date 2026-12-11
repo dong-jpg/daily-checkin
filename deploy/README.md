@@ -77,15 +77,24 @@ cp deploy/vps/cron.example 里的两行到 crontab -e
 - API Key 由 `--env-file`（默认 `~/.config/daily-checkin/rainyun.env`）提供，cron 里不出现密钥；
 - 退出码：0 正常/无需操作，2 API 或参数错误，3 等待超时。
 
-## 6. 还没在真机上验证的部分
+## 6. 云电脑上确认到的情况
 
-以下内容来自参考实现（LMTXQ/Rainyun-QingLong, MIT）的观测，**未在真实账号上跑通**：
+在 `leshao1` 上用真账号核对过、已经对齐的部分：
 
-- 签到页三个选择器与 badge 文案（`button.daily-check-in-task`、`.daily-check-in__title`、`.daily-check-in__status`）；
-- Cap PoW：`cap-widget` 的 shadow DOM 触发按钮与 `data-state` 取值；
-- 登录表单字段名（`login-field` / `login-password`）与登录 POST 的实际路径；
-- `/user/` 返回体里的身份字段名，`/product/rcs/{id}/` 的状态字段名，以及 RGPU 的 `product_type` 取值。
+- 登录表单字段与登录 POST 的实际路径（`https://api.v2.rainyun.com/user/login`）；
+- `/user/` 里的身份（`data.Id`）与积分余额（`data.Points`，每次签到 +500）；
+- 签到页徽章点击后仍停在「去签到」，站点不写已签到的标记，所以成功与否只能由积分余额上涨确认；
+- `GET /product/id_list` 返回空对象时按 0 台实例处理。
 
-第一次在云电脑上跑，请看着 `journalctl --user -u daily-checkin.service`：
-读不到状态会明确报 `needs_login` 或 `failed`，不会盲点按钮。把实际选择器补进
-`docs/contracts.md` 的雨云小节即可。
+还差一项，而且**不是本工具能补上的**：
+
+- Cap PoW（`cap-widget`）：控件先在控制台打出
+  `[instr_blocked] Instrumentation blocked (automated_browser)`，随后自己取消
+  `POST https://cap.rainyun.cn/<id>/redeem`，也就是站点主动拒绝自动化浏览器。
+  工具不去绕过它（不加指纹隐藏补丁、不摘 CDP），所以这一步如实报
+  `needs_verification`，由人在浏览器里手动点一次签到。
+  `button.daily-check-in-task`、`.daily-check-in__title`、`.daily-check-in__status`
+  三个选择器已按真机文案对齐。
+
+因此定时器每天会报一次 `needs_verification`（约 10 秒就返回，不会空等），
+人工补签一次即可；等站点改了策略再回来调 `_rainyun_cap`。
