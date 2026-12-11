@@ -8,16 +8,16 @@ set -eu
 MODE=checkin
 if [ "$#" -gt 0 ]; then MODE="$1"; fi
 
-DATA_DIR="$DAILY_CHECKIN_DATA_DIR"
+DATA_DIR="${DAILY_CHECKIN_DATA_DIR:-}"
 if [ -z "$DATA_DIR" ]; then DATA_DIR="$HOME/.local/share/daily-checkin"; fi
 
-PYTHON="$DAILY_CHECKIN_PYTHON"
+PYTHON="${DAILY_CHECKIN_PYTHON:-}"
 if [ -z "$PYTHON" ]; then PYTHON=python3; fi
 
 # A real display is what makes the Cap proof-of-work reliable; see deploy/README.
-DAILY_CHECKIN_BROWSER_HEADLESS="$DAILY_CHECKIN_BROWSER_HEADLESS"
+DAILY_CHECKIN_BROWSER_HEADLESS="${DAILY_CHECKIN_BROWSER_HEADLESS:-}"
 if [ -z "$DAILY_CHECKIN_BROWSER_HEADLESS" ]; then
-  if [ -n "$DISPLAY" ]; then
+  if [ -n "${DISPLAY:-}" ]; then
     DAILY_CHECKIN_BROWSER_HEADLESS=0
   else
     DAILY_CHECKIN_BROWSER_HEADLESS=1
