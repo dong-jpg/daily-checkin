@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .models import CheckinError, HttpResponse, Identity, Observation, SiteConfig, Transport
 
-_FAMILIES = {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun"}
+_FAMILIES = {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun",
+             "altare"}
 _MESSAGES = {
     "due": "No check-in receipt was found for this day.",
     "already": "The site confirmed a check-in for this day.",
@@ -143,6 +144,10 @@ def adapter_for(site: SiteConfig, transport: Transport):
         from .rainyun import RainyunAdapter
 
         return RainyunAdapter(site, transport)
+    if site.family == "altare":
+        from .altare import AltareAdapter
+
+        return AltareAdapter(site, transport)
     return SiteAdapter(site, transport)
 
 

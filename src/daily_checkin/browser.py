@@ -22,7 +22,8 @@ from .models import Challenge, CheckinError, HttpResponse, Identity, SiteConfig
 
 
 _SECRET_FIELD = re.compile(r"token|secret|password|passwd|cookie|authorization|credential|api.?key", re.I)
-_FAMILIES = {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun"}
+_FAMILIES = {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun",
+             "altare"}
 _MAX_BODY = 262144
 _HTTP_DATE = re.compile(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT")
 _PROFILE_GUARD = threading.Lock()
@@ -34,10 +35,18 @@ _LOGIN_POST_PATHS = {
     "/api/user/login", "/api/user/login/2fa", "/api/user/2fa/verify", "/api/v1/auth/login",
     "/api/v1/auth/2fa/verify", "/api/v1/auth/login/2fa", "/api/v1/auth/refresh",
 }
+#: Only the Altare console authenticates through these; the shared set above must
+#: not widen the login window on every other family's origin.
+_ALTARE_LOGIN_POST_PATHS = {
+    "/api/auth/login", "/api/auth/login/challenge", "/api/auth/login/challenge/resend",
+    "/api/auth/step-up/verify",
+}
 _CHECKIN_PATHS = {
     "/api/user/checkin", "/api/user/sign_in", "/api/user/daily", "/api/checkin",
     "/api/v1/check-in", "/api/v1/welfare/checkin",
 }
+_TENANT_PLACEHOLDER = "{tenant}"
+_ALTARE_TEAMS_PATH = "/api/tenants"
 _LOGIN_EVIDENCE_FIELDS = {
     "id", "checked_in", "checkin_date", "check_in_date", "date", "day", "today", "created_at",
     "checkin_at", "quota_awarded",
@@ -223,6 +232,13 @@ _FETCH = r"""async (p) => {
             const token = read('auth_token');
             if (typeof token === 'string' && /^[\x21-\x7e]{1,16384}$/.test(token))
                 headers.authorization = 'Bearer ' + token;
+        } else if (p.family === 'altare') {
+            const token = read('manhattan_token');
+            if (typeof token === 'string' && /^[\x21-\x7e]{1,16384}$/.test(token))
+                headers.authorization = 'Bearer ' + token;
+            if (p.method === 'POST') {
+                try {headers['Idempotency-Key'] = crypto.randomUUID();} catch {}
+            }
         } else {
             let user = null;
             try {user = JSON.parse(read('user') || 'null');} catch {}
@@ -489,6 +505,8 @@ class BrowserTransport:
         # Auto login is attempted once per session: a failure means a person has
         # to finish the login, never that the tool should try again.
         self._auto_login_used = False
+        self._login_post_paths = _LOGIN_POST_PATHS | (
+            _ALTARE_LOGIN_POST_PATHS if site.family == "altare" else frozenset())
         # A check-in click needs the site's API and its proof-of-work origin;
         # the window closes as soon as the action returns.
         self._rainyun_action = False
@@ -510,11 +528,14 @@ class BrowserTransport:
         allowed = {("GET", self.site.user_path)}
         if self.site.family == "newapi":
             allowed.add(("GET", "/api/status"))
-        if self.site.status_path:
+        # A tenant-scoped route is admitted by _tenant_template_route only; the
+        # unexpanded template itself must never count as a registered path.
+        if self.site.status_path and _TENANT_PLACEHOLDER not in self.site.status_path:
             allowed.add(("GET", self.site.status_path))
-        if self.site.checkin_path and self.site.family != "agentrouter":
+        if (self.site.checkin_path and self.site.family != "agentrouter"
+                and _TENANT_PLACEHOLDER not in self.site.checkin_path):
             allowed.add(("POST", self.site.checkin_path))
-        if (method, parsed.path) not in allowed:
+        if (method, parsed.path) not in allowed and not self._tenant_template_route(method, parsed.path):
             raise ValueError("Request is outside the registered site routes")
         if not parsed.query:
             return
@@ -553,6 +574,21 @@ class BrowserTransport:
         if not valid:
             raise ValueError("Request query is not registered")
 
+    def _tenant_template_route(self, method: str, path: str) -> bool:
+        """A team-scoped route whose one {tenant} segment is validated here."""
+        if self.site.family != "altare" or method not in {"GET", "POST"}:
+            return False
+        if method == "GET" and path == _ALTARE_TEAMS_PATH:
+            return True
+        template = self.site.status_path if method == "GET" else self.site.checkin_path
+        if not template:
+            return False
+        prefix, marker, suffix = template.partition(_TENANT_PLACEHOLDER)
+        if not marker or not path.startswith(prefix) or not path.endswith(suffix):
+            return False
+        tenant = path[len(prefix):len(path) - len(suffix)]
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tenant))
+
     def _guard_request(self, route):
         """A one-shot marker prevents page-load or concurrent script check-ins."""
         request = route.request
@@ -590,7 +626,7 @@ class BrowserTransport:
             if request.method not in {"GET", "HEAD", "OPTIONS"}:
                 is_login = self._login_mode and (
                     origin in _PROVIDER_ORIGINS or (
-                        origin == self.origin and parsed.path in _LOGIN_POST_PATHS | {self.site.login_path}
+                        origin == self.origin and parsed.path in self._login_post_paths | {self.site.login_path}
                         and parsed.path not in _CHECKIN_PATHS | {self.site.checkin_path}
                     )
                 )

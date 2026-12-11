@@ -8,7 +8,7 @@ def test_init_and_list_are_offline(tmp_path, capsys):
     assert main(["--data-dir", str(tmp_path), "init"]) == 0
     assert main(["--data-dir", str(tmp_path), "list"]) == 0
     result = capsys.readouterr().out
-    assert "anyrouter" in result and "17" in result
+    assert "anyrouter" in result and "altare" in result
 
 
 def test_import_backup_reports_counts_not_credentials(tmp_path, capsys):

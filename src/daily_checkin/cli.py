@@ -17,7 +17,7 @@ def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(description="Local daily check-in; run is read-only unless --execute is set.")
     command.add_argument("--data-dir", type=Path, default=None)
     actions = command.add_subparsers(dest="command", required=True)
-    actions.add_parser("init", help="Initialize the 18 built-in sites without credentials")
+    actions.add_parser("init", help="Initialize the 19 built-in sites without credentials")
     importer = actions.add_parser("import-backup", help="Import healthy active site metadata, never tokens")
     importer.add_argument("path", type=Path)
     actions.add_parser("list", help="List configured sites without accessing them")

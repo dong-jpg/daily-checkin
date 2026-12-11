@@ -261,6 +261,48 @@ raises `uncertain` (ambiguous mutation, reconcile only); an unreadable page is
 authenticated. Auto login is attempted at most once per browser session; a
 Tencent slider fails closed to `needs_login` so a person logs in once.
 
+## Altare team-scoped family
+
+`altare` is a registered HTTP family whose routes carry one team id, so its
+SiteConfig holds templates:
+
+- `user_path=/api/user/me`
+- `status_path=/api/tenants/{tenant}/rewards`
+- `checkin_path=/api/tenants/{tenant}/rewards/claim`
+
+`adapter_for()` returns `AltareAdapter` (altare.py). The adapter reads
+`GET /api/tenants`, keeps only teams whose `role` is `"owner"` (at most 20),
+and substitutes a tenant matching `[A-Za-z0-9_-]{1,64}` into one template. No
+team id, token, script or URL is accepted from configuration, the UI, a backup
+import or a site record.
+
+`BrowserTransport._tenant_template_route` is the only place the tenant segment
+is admitted: `GET /api/tenants` is a fixed route, the placeholder must appear
+exactly once in the configured template, and queries or other methods are
+refused. A template containing the placeholder is never added to the literal
+route allowlist, so the unexpanded path is rejected at the boundary.
+
+Auth: the console keeps its bearer token in `localStorage.manhattan_token`.
+The page fetch channel attaches it only for `family == "altare"` and adds an
+`Idempotency-Key` to POST, mirroring the console client. The token never
+returns to Python, is never stored, and is never logged. `_LOGIN_POST_PATHS`
+also covers `/api/auth/login`, `/api/auth/login/challenge` and
+`/api/auth/step-up/verify` so a manual email/password login is not aborted by
+the request guard.
+
+Identity: `GET /api/user/me` -> `{user: {id, emailVerified}}`; the bound UID is
+`user.id`. `emailVerified === false` is `needs_verification`; nothing else is
+read from the profile.
+
+States: `due` when any owned team's `daily.canClaim` is `true`; `already` when
+every owned team was read and reports `false`; a per-team read problem is kept
+and returned only if no owned team is due; `unsupported` when no owned team
+exists. The 20-team cap applies to owned teams, not to every row in the list.
+Submission is one POST to the due team, then a fresh status read: `success`
+(unit `cents`, from `totalRewardCents`) only when the claim flag is gone;
+otherwise `uncertain`, or `already` when that read shows today's claim. The
+day boundary is UTC, verified.
+
 ## Point renewal
 
 `renew` is a separate CLI command: it never runs inside `run` and never opens a

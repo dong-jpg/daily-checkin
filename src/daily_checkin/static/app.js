@@ -569,7 +569,7 @@
     ui.dialogTitle.textContent = "删除站点";
     ui.dialogDescription.textContent = "即将从本机删除以下站点，包括它的本地回执、冷却记录和站点设置。此操作不可恢复；不会访问该网站，也不会撤销已发出的签到。";
     ui.targets.replaceChildren(node("li", "", `${site.name} · ${site.origin}`));
-    ui.safety.textContent = "此操作不可恢复。删除全部站点后重启服务，会自动恢复 17 个内置站点；导入过的站点需重新导入。删除期间如有后台任务运行会先被拒绝。";
+    ui.safety.textContent = "此操作不可恢复。删除全部站点后重启服务，会自动恢复 19 个内置站点；导入过的站点需重新导入。删除期间如有后台任务运行会先被拒绝。";
     ui.confirm.textContent = "确认删除";
     ui.dialog.showModal();
   }

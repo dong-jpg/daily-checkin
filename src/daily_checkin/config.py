@@ -66,7 +66,8 @@ def validate_site(site: SiteConfig) -> None:
     for path in (site.login_path, site.user_path, site.checkin_path, site.status_path, site.page_path):
         if path:
             validate_request_path(path)
-    if site.family not in {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun"}:
+    if site.family not in {"newapi", "anyrouter", "sub2api", "sidrune", "welfare", "agentrouter", "rainyun",
+                           "altare"}:
         raise ValueError("Unsupported site family")
     if (site.login_method not in {"manual", "linuxdo", "github", "rainyun-auto"}
             or site.solver not in {"none", "solverq", "pigeon"}):

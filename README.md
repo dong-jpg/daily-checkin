@@ -39,7 +39,7 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
 .\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir list
 ```
 
-仓库**仅内置 17 个站点的公开配置**，不带登录会话或账户 UID。`init` 和 `list` 只处理本地数据。
+仓库**仅内置 19 个站点的公开配置**，不带登录会话或账户 UID。`init` 和 `list` 只处理本地数据。
 可选导入自己的备份；请传原文件路径，不要把备份复制到仓库：
 
 ```powershell
@@ -120,7 +120,7 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
 删除**只移除本机数据**（站点设置、本地回执、冷却记录），不会访问该网站，也不会撤销已发出的签到；操作需在确认对话框中明确确认，不可恢复。
 
 - 后台任务（查询/签到/登录）运行期间删除会被拒绝，任务结束后重试。
-- 删除全部站点并重启服务，会自动恢复 17 个内置站点；重新运行 `init` 也可恢复内置站点；导入过的站点需重新 `import-backup`。
+- 删除全部站点并重启服务，会自动恢复 19 个内置站点；重新运行 `init` 也可恢复内置站点；导入过的站点需重新 `import-backup`。
 - 专用浏览器 profile 中的登录会话不随站点删除清除；重新添加同一站点可能沿用旧会话。
 - 删除站点不影响已安装的计划任务（任务按当前站点清单执行）。
 
@@ -156,6 +156,32 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
 - 点了按钮但页面没有确认 → `uncertain`（可能已生效），之后只核对、不重投。
 - 自动登录每个浏览器会话最多一次；检测到腾讯滑块直接失败关闭，提示手动登录一次。
 - 回执里的奖励是脚本实际领取的「500 积分」选项，不是余额差推算。
+
+### Altare（第 19 个内置站点）
+
+Altare 控制台的每日奖励页（`/billing/rewards/daily`）每个 **UTC 日**、每个账号只能在一个
+**自己拥有（role=owner）的团队**上领取一次。它走已注册的 HTTP 路由，不是页面点击：
+
+- `GET /api/tenants` → 只保留 `role == "owner"` 的团队；没有拥有团队就是 `unsupported`。
+- `GET /api/tenants/{tenant}/rewards` → 读 `daily.canClaim`：`true` 为 `due`，全部读到且都为 `false` 才是 `already`。
+  某个团队读不到（403/404/500 等）时继续看其它团队，只有一个团队都读不到又不 `due` 时才报它的问题。
+- `POST /api/tenants/{tenant}/rewards/claim` → 提交后**必须再读一次状态**，只有 `canClaim` 变 `false` 才算 `success`；
+  响应体本身只用来取 `totalRewardCents`，不单独当作回执。
+
+登录：在专用浏览器里手动登录 `console.altare.gg`（邮箱/密码）。令牌只存在于该页面的
+`localStorage`（`manhattan_token`），由页面请求通道临时附加，不写入数据库、日志或配置。
+奖励按站点返回的 `totalRewardCents` 原样显示，单位 `cents`，不换算成 bolts、不推算余额差。
+
+已有本地数据库升级后运行一次 `init` 合并这一站。`init` 只加配置、不带账户 UID，未绑定时任何
+`run` 都直接返回 `needs_login`，所以先登录一次：
+
+1. `... -m daily_checkin --data-dir $DataDir login altare`：在专用浏览器里用邮箱/密码登录；
+   站点把这次登录判定为新位置时会向邮箱发验证码，在窗口里输入即可。绑定的是
+   `GET /api/user/me` 的 `user.id`，之后长期复用该 profile 的会话。
+2. 只读核对：`... run --site altare`
+3. 确认是 `due` 后再实际领取：`... run --site altare --execute`
+
+领取归属站点自己的 UTC 当天；如果提交跨过 UTC 午夜，这次结果记为 `uncertain`，不会记到前一天。
 
 ### 积分续费（renew）
 

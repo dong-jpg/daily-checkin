@@ -38,4 +38,11 @@ def builtin_sites() -> list[SiteConfig]:
                    login_path="/auth/login", user_path="", checkin_path="", status_path="",
                    page_path="/account/reward/earn", login_method="rainyun-auto",
                    timezone="Asia/Shanghai", timezone_verified=True),
+        # Altare claims once per person per UTC day, on one team the account
+        # owns; the adapter accepts only the site's own daily-status receipt.
+        SiteConfig("altare", "Altare", "https://console.altare.gg", family="altare",
+                   login_path="/login", user_path="/api/user/me",
+                   checkin_path="/api/tenants/{tenant}/rewards/claim",
+                   status_path="/api/tenants/{tenant}/rewards",
+                   page_path="/billing/rewards/daily", timezone="UTC", timezone_verified=True),
     ]

@@ -54,14 +54,16 @@ def test_duplicate_conflicting_account_does_not_choose_silently():
     assert report.warnings
 
 
-def test_builtin_eighteen_unique_routes():
+def test_builtin_nineteen_unique_routes():
     sites = builtin_sites()
-    assert len(sites) == 18
-    assert len({s.id for s in sites}) == len({s.origin for s in sites}) == 18
+    assert len(sites) == 19
+    assert len({s.id for s in sites}) == len({s.origin for s in sites}) == 19
     lookup = {s.id: s for s in sites}
     assert lookup["anyrouter"].timezone == "UTC"
     assert lookup["sidrune"].status_path == "/api/v1/welfare/records"
     assert lookup["luckyg"].checkin_path == "/api/user/daily"
+    assert lookup["altare"].timezone == "UTC"
+    assert lookup["altare"].status_path == "/api/tenants/{tenant}/rewards"
     assert all(s.expected_uid is None for s in sites)
 
 
