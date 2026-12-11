@@ -342,6 +342,7 @@ _RAINYUN_STATE_TIMEOUT = 15.0
 _RAINYUN_ACTION_TIMEOUT = 120.0
 _RAINYUN_SIGNED_TIMEOUT = 60.0
 _RAINYUN_LOGIN_TIMEOUT = 60.0
+_RAINYUN_FORM_TIMEOUT = 15.0
 _RAINYUN_CLICK_GRANTS = 8
 _RAINYUN_LOGIN_GRANTS = 12
 
@@ -864,6 +865,13 @@ class BrowserTransport:
                 self.page.goto(self.origin + self.site.login_path, wait_until="domcontentloaded", timeout=30000)
             except Exception:
                 raise CheckinError("needs_verification", "The login page could not be opened") from None
+            # The site renders the form from its own script after DOMContentLoaded.
+            try:
+                for field in (rainyun_login.ACCOUNT_FIELD, rainyun_login.PASSWORD_FIELD):
+                    self.page.wait_for_selector(f'input[name="{field}"]',
+                                                timeout=int(_RAINYUN_FORM_TIMEOUT * 1000))
+            except Exception:
+                raise CheckinError("needs_verification", "The login form was not recognized") from None
             try:
                 filled = self.page.evaluate(_RAINYUN_LOGIN_FILL, {
                     "account_field": rainyun_login.ACCOUNT_FIELD,
