@@ -106,6 +106,16 @@ def test_the_renewal_limit_caps_one_run():
     assert len([call for call in calls if call[0] == "POST"]) == 2
 
 
+def test_an_account_owning_no_instances_reports_an_empty_plan():
+    client, calls = make_client({("GET", "/user/"): {"ID": 7, "Points": 2000},
+                                 ("GET", "/product/id_list"): {}})
+    assert client.instances("rcs") == []
+    report = plan_renewals(client, product_types=("rcs",), now=NOW)
+    assert report["renewals"] == []
+    assert report["points"] == 2000
+    assert all(method != "POST" for method, _, _ in calls)
+
+
 def test_a_failed_renewal_is_counted_and_does_not_claim_success():
     table = routes()
     def handler(request):

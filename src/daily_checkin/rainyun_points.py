@@ -115,7 +115,12 @@ class RainyunClient:
     def instances(self, product_type: str = "rcs") -> list[int]:
         product_type = _product_type(product_type)
         data = self._request("GET", f"/product/id_list?product_type={product_type}")
-        ids = data.get(product_type) if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise RainyunError("The Rainyun instance list was not recognized")
+        ids = data.get(product_type)
+        # The API omits the product type entirely when the account owns none of them.
+        if ids is None:
+            return []
         if not isinstance(ids, list):
             raise RainyunError("The Rainyun instance list was not recognized")
         return [item for item in (_as_id(value) for value in ids) if item is not None]
