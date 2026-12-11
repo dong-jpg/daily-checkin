@@ -586,6 +586,10 @@ class BrowserTransport:
                         and parsed.path not in _CHECKIN_PATHS | {self.site.checkin_path}
                     )
                 )
+                if not is_login and self._login_mode and self.site.family == "rainyun":
+                    from .rainyun import API_ORIGIN, LOGIN_POST_PATH
+
+                    is_login = origin == API_ORIGIN and parsed.path == LOGIN_POST_PATH
                 if not is_login and not self._human_verification_request(request, origin, parsed.path):
                     route.abort()
                     return

@@ -25,6 +25,10 @@ REWARD_LABEL = "500 积分"
 CAP_WIDGET = "cap-widget"
 TCAPTCHA_FRAME = "tcaptcha_iframe_dy"
 
+#: The login form posts its credentials to the API origin, not to the page origin.
+API_ORIGIN = "https://api.v2.rainyun.com"
+LOGIN_POST_PATH = "/user/login"
+
 #: The reward the tool claims for itself; the site offers this option in the modal.
 REWARD_POINTS = 500
 REWARD_UNIT = "points"
