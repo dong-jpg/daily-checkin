@@ -108,6 +108,17 @@ class RainyunAdapter:
                 pass
         raise CheckinError("needs_login", _MESSAGES["needs_login"])
 
+    def _points(self) -> int | None:
+        from .rainyun_points import RainyunClient, RainyunError, api_key
+
+        key = api_key()
+        if not key:
+            return None
+        try:
+            return RainyunClient(key).points()
+        except RainyunError:
+            return None
+
     def identity(self) -> Identity:
         from .rainyun_points import RainyunError, account_id
 
@@ -137,6 +148,7 @@ class RainyunAdapter:
         state = self._read_state()
         if state["signed"]:
             return self._observation("already", day)
+        balance = self._points()
         try:
             outcome = self.transport.click_checkin()
         except CheckinError as error:
@@ -148,4 +160,9 @@ class RainyunAdapter:
             return self._observation("uncertain", day)
         if outcome.get("signed") is True:
             return self._observation("success", day, reward=REWARD_POINTS)
+        # The badge stays on 去签到 after a claim, so the point balance is the
+        # only receipt this site gives: a rise confirms the check-in.
+        claimed = self._points()
+        if balance is not None and claimed is not None and claimed > balance:
+            return self._observation("success", day, reward=claimed - balance)
         return self._observation("uncertain", day)

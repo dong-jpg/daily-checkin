@@ -60,6 +60,20 @@ class Page:
         return self.login_result
 
 
+def test_a_rising_point_balance_confirms_the_check_in():
+    adapter = RainyunAdapter(rainyun_site(), Page([UNSIGNED, UNSIGNED], click={"signed": False}))
+    balances = iter([2000, 2500])
+    adapter._points = lambda: next(balances)
+    observation = adapter.submit(DAY)
+    assert (observation.state, observation.reward) == ("success", 500)
+
+
+def test_a_flat_point_balance_stays_uncertain():
+    adapter = RainyunAdapter(rainyun_site(), Page([UNSIGNED, UNSIGNED], click={"signed": False}))
+    adapter._points = lambda: 2000
+    assert adapter.submit(DAY).state == "uncertain"
+
+
 def test_the_builtin_site_drives_the_earn_page_only():
     site = next(item for item in builtin_sites() if item.id == "rainyun")
     assert (site.family, site.page_path) == ("rainyun", "/account/reward/earn")
