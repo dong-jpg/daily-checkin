@@ -87,7 +87,7 @@ cp deploy/vps/cron.example 里的两行到 crontab -e
 在 `leshao1` 上用真账号核对过、已经对齐的部分：
 
 - 登录表单字段与登录 POST 的实际路径（`https://api.v2.rainyun.com/user/login`）；
-- `/user/` 里的身份（`data.Id`）与积分余额（`data.Points`，每次签到 +500）；
+- `/user/` 里的身份（`data.ID`）与积分余额（`data.Points`，每次签到 +500）；
 - 领取成功后徽章变成「已完成」、弹窗标题变成「今日已签到」，所以页面自己会留痕；
 - `GET /product/id_list` 返回空对象时按 0 台实例处理；
 - `button.daily-check-in-task`、`.daily-check-in__title`、`.daily-check-in__status`
