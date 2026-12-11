@@ -342,6 +342,7 @@ _FALSY = {"0", "false", "no", "off"}
 _RAINYUN_STATE_TIMEOUT = 15.0
 _RAINYUN_ACTION_TIMEOUT = 120.0
 _RAINYUN_SIGNED_TIMEOUT = 60.0
+_RAINYUN_CAP_MOUNT_TIMEOUT = 15.0
 _RAINYUN_LOGIN_TIMEOUT = 60.0
 _RAINYUN_FORM_TIMEOUT = 15.0
 _RAINYUN_CLICK_GRANTS = 8
@@ -831,16 +832,21 @@ class BrowserTransport:
     def _rainyun_cap(self, deadline: float) -> bool:
         from .rainyun import CAP_WIDGET
 
+        # The widget mounts a few seconds after the reward is picked, so absence
+        # only means "no verification needed" once that grace period has passed.
+        mount_deadline = min(deadline, time.monotonic() + _RAINYUN_CAP_MOUNT_TIMEOUT)
         while True:
             try:
                 status = self.page.evaluate(_RAINYUN_CAP_CLICK, {"widget": CAP_WIDGET})
             except Exception:
                 raise CheckinError("needs_verification", "Human verification could not be started") from None
-            if status == "absent":
-                return True
             if status == "clicked":
                 break
-            if self.page.is_closed() or time.monotonic() >= deadline:
+            if self.page.is_closed():
+                return False
+            if status == "absent" and time.monotonic() >= mount_deadline:
+                return True
+            if time.monotonic() >= deadline:
                 return False
             self.page.wait_for_timeout(400)
         while True:
