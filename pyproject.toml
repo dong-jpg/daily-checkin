@@ -17,6 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
+# Only the ChromeDriver channel needs this; the default Playwright channel does not.
+selenium = ["selenium>=4.20,<5"]
 
 [project.scripts]
 daily-checkin = "daily_checkin.cli:main"

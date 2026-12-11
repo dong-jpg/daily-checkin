@@ -1251,8 +1251,47 @@ class BrowserFactory:
 
     @contextmanager
     def open(self, site: SiteConfig):
+        from . import rainyun_cap
+
+        if site.family == "rainyun" and rainyun_cap.selected():
+            with self._cap_session(site) as instance:
+                yield instance
+            return
         with self._session(site, headless=self.headless, login_mode=False) as instance:
             yield instance
+
+    @contextmanager
+    def _cap_session(self, site: SiteConfig):
+        """The earn page through ChromeDriver, on the profile the other channel uses.
+
+        Sharing the profile is what carries a signed-in session across the two
+        channels, so a login done in the Playwright window is usable here and the
+        reverse. The same guard keeps both from opening it at once.
+        """
+        from . import rainyun_cap
+
+        _validate_origin(site.origin, self._allow_test_localhost)
+        profile = self.data_dir / "browser-profile"
+        if profile.is_symlink() or profile.resolve() != profile:
+            raise CheckinError("failed", "Dedicated browser profile is not a regular directory")
+        with _PROFILE_GUARD:
+            if profile in _ACTIVE_PROFILES:
+                raise CheckinError("failed", "Dedicated browser profile is already in use")
+            _ACTIVE_PROFILES.add(profile)
+        instance = None
+        try:
+            profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+            instance = rainyun_cap.CapBrowser(site, profile)
+            instance.start()
+            instance.open_checkin_page()
+            yield instance
+        finally:
+            released = instance is None or instance.close()
+            if released:
+                with _PROFILE_GUARD:
+                    _ACTIVE_PROFILES.discard(profile)
+            else:
+                raise CheckinError("failed", "Dedicated browser did not close safely")
 
     def login(self, site: SiteConfig, *, timeout: int = 300) -> Identity:
         if type(timeout) is not int or not 1 <= timeout <= 3600:
