@@ -119,3 +119,44 @@ ChromeDriver 通道照搬参考实现（LMTXQ/Rainyun-QingLong, MIT）的 clean 
 
 `login rainyun` 仍然走 Playwright（滑块要人看着），两条通道共用
 `<数据目录>/browser-profile`，所以登录态互通。
+
+## 7. 阅读工作台（可选）
+
+同一个仓库、同一个虚拟环境已经包含阅读端。阅读数据默认放在
+`~/.local/share/daily-checkin/reader`；云端建议显式指定持久盘目录。
+
+首次仍需在云桌面里人工完成登录、绑定和页面诊断：
+
+```bash
+DISPLAY=:1 ~/daily-checkin/.venv/bin/daily-checkin reader \
+  --data-dir /data/daily-checkin/reader serve --browser chromium
+# 浏览器访问 http://127.0.0.1:8771；完成后停止 serve，再启用自动任务
+```
+
+也可以直接使用统一工作台 `daily-checkin serve`，阅读页在 `/reader/`（同一 8769 端口）。
+
+让签到任务结束后顺带触发一轮阅读（异步、可跳过，不延长机器占用）：
+
+```bash
+export DAILY_CHECKIN_READER_ENABLED=1
+export DAILY_CHECKIN_READER_DATA_DIR=/data/daily-checkin/reader
+export DAILY_CHECKIN_READER_BROWSER=chromium
+sh ~/daily-checkin/scripts/cloud-run.sh checkin
+```
+
+- 主任务结束后用 `systemd-run` 异步启动；触发失败只记日志，不影响签到结果，也不申请 hold。
+- 同一 `trigger-id` 重复触发会跳过；上一轮仍在运行则新触发直接失败。每次新的恢复应换 ID。
+- 也可显式跑一轮：`daily-checkin reader --data-dir ... run-once --enabled --trigger-id ...`。
+- 没有现成就绪事件时，可另装 `deploy/systemd/linuxdo-reader-wake.service`（尽力检测，
+  不要和上面的触发方式同时启用）。
+- `serve` 持有阅读 profile 锁，期间单轮会以 `profile_locked` 跳过。
+
+systemd user 服务读不到交互 shell 的 `export`，需要 drop-in：
+
+```ini
+# ~/.config/systemd/user/daily-checkin.service.d/reader.conf
+[Service]
+Environment=DAILY_CHECKIN_READER_ENABLED=1
+Environment=DAILY_CHECKIN_READER_DATA_DIR=/data/daily-checkin/reader
+Environment=DAILY_CHECKIN_READER_BROWSER=chromium
+```

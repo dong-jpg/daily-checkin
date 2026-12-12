@@ -1,5 +1,6 @@
-include start.cmd requirements-dev.lock .env.example
-recursive-include scripts *.ps1
+include start.cmd requirements-dev.lock .env.example README.md
+recursive-include scripts *.ps1 *.sh
 recursive-include docs *.md
-include tests/ui_fixture_server.py
+recursive-include deploy *.service *.example *.py
+recursive-include tests *.py *.html
 global-exclude __pycache__ *.py[cod]

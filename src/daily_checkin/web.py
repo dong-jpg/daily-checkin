@@ -1,11 +1,12 @@
 import secrets
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -77,7 +78,7 @@ class Worker:
         threading.Thread(target=perform, name="daily-checkin-worker", daemon=True).start()
 
 
-def create_app(data_dir: Path, *, runner=None, relay=None) -> FastAPI:
+def create_app(data_dir: Path, *, runner=None, relay=None, reader_app=None, reader_shutdown=None) -> FastAPI:
     from .solvers import SolverService
 
     store = Store(data_dir)
@@ -93,8 +94,31 @@ def create_app(data_dir: Path, *, runner=None, relay=None) -> FastAPI:
         runner = Runner(store, BrowserFactory(data_dir, relay=relay), solver)
     worker = Worker(runner)
     token = secrets.token_urlsafe(32)
-    app = FastAPI(title="Daily Checkin", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if reader_shutdown is not None:
+                try:
+                    await reader_shutdown()
+                except Exception:
+                    pass
+
+    app = FastAPI(
+        title="Daily Checkin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    def _harden(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        )
+        return response
 
     @app.middleware("http")
     async def local_security(request: Request, call_next):
@@ -129,6 +153,10 @@ def create_app(data_dir: Path, *, runner=None, relay=None) -> FastAPI:
                 response.headers["Access-Control-Allow-Origin"] = origin
                 response.headers["Vary"] = "Origin"
             return response
+        if path == "/reader" or path.startswith("/reader/"):
+            # The mounted reader app enforces its own Host, Origin and token
+            # rules; do not require the check-in session token for it.
+            return _harden(await call_next(request))
         if request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse({"detail": "Cross-site access is not allowed"}, status_code=403)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -137,15 +165,7 @@ def create_app(data_dir: Path, *, runner=None, relay=None) -> FastAPI:
             expected = f"{request.url.scheme}://{request.headers.get('host', '')}"
             if not secrets.compare_digest(supplied, token) or (origin is not None and origin != expected):
                 return JSONResponse({"detail": "Local session authorization required"}, status_code=403)
-        response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-            "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        )
-        return response
+        return _harden(await call_next(request))
 
     def site_view(site, latest):
         return {key: getattr(site, key) for key in (
@@ -290,6 +310,22 @@ def create_app(data_dir: Path, *, runner=None, relay=None) -> FastAPI:
             raise HTTPException(400, "The relay request body is not valid") from None
         request.state.relay_body = body
         return relay_dispatch("cancel", request)
+
+    @app.get("/reader", include_in_schema=False)
+    def reader_redirect():
+        return RedirectResponse(url="/reader/", status_code=307)
+
+    if reader_app is not None:
+        app.mount("/reader", reader_app, name="reader")
+    else:
+        @app.get("/reader/", include_in_schema=False)
+        def reader_unavailable():
+            return HTMLResponse(
+                "<!doctype html><meta charset='utf-8'><title>阅读工作台</title>"
+                "<p>阅读工作台没有启动：阅读专用浏览器配置正被其他进程占用，或已使用 --no-reader。"
+                "结束占用后重启 serve。</p>",
+                status_code=503,
+            )
 
     app.state.worker = worker
     app.state.store = store

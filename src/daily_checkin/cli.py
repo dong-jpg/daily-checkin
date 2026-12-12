@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -37,8 +38,18 @@ def parser() -> argparse.ArgumentParser:
     renew.add_argument("--min-reserve", type=int, default=5000)
     renew.add_argument("--blacklist", action="append", default=None)
     renew.add_argument("--max-renewals", type=int, default=5)
-    serve = actions.add_parser("serve", help="Open a local-only dashboard server (does not start check-in)")
+    serve = actions.add_parser(
+        "serve", help="Open one local-only dashboard for check-in and LinuxDo reading")
     serve.add_argument("--port", type=int, default=8769)
+    serve.add_argument("--reader-data-dir", type=Path, default=None,
+                       help="Reader data directory; defaults to <data-dir>/reader")
+    serve.add_argument("--no-reader", action="store_true", help="Serve only the check-in workbench")
+    serve.add_argument("--browser", choices=("msedge", "chrome", "chromium"), default=None)
+    serve.add_argument("--executable-path", type=Path, default=None)
+    serve.add_argument("--headless", action="store_true")
+    reader = actions.add_parser(
+        "reader", help="LinuxDo reading: serve, status, run-once or watch-wake", add_help=False)
+    reader.add_argument("reader_args", nargs=argparse.REMAINDER)
     return command
 
 
@@ -46,11 +57,125 @@ def _print(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _reader_command_index(tokens):
+    """Return the index of a leading "reader" command, or None.
+
+    Only the global --data-dir may appear before it; delegating before argparse
+    keeps the reader's own options (including --data-dir) intact.
+    """
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-h", "--help"):
+            return None
+        if token == "--data-dir":
+            index += 2
+            continue
+        if token.startswith("--data-dir="):
+            index += 1
+            continue
+        return index if token == "reader" else None
+    return None
+
+
+def _delegate_reader(tokens, index: int) -> int:
+    from .reader.cli import main as reader_main
+
+    explicit = None
+    cursor = 0
+    while cursor < index:
+        token = tokens[cursor]
+        if token == "--data-dir":
+            explicit = Path(tokens[cursor + 1])
+            cursor += 2
+        elif token.startswith("--data-dir="):
+            explicit = Path(token.split("=", 1)[1])
+            cursor += 1
+        else:
+            cursor += 1
+    root = explicit or default_data_dir()
+    reader_dir = _reader_data_dir(root, None, allow_legacy=explicit is None)
+    return reader_main(["--data-dir", str(reader_dir), *tokens[index + 1:]])
+
+
+def _reader_data_dir(root: Path, explicit: Path | None, *, allow_legacy: bool) -> Path:
+    if explicit is not None:
+        return explicit
+    candidate = root / "reader"
+    if allow_legacy and not candidate.exists():
+        from .reader.config import default_data_dir as legacy_reader_dir
+
+        legacy = legacy_reader_dir()
+        if legacy.exists():
+            return legacy
+    return candidate
+
+
+@contextmanager
+def _reader_bundle(reader_dir: Path, port: int, args):
+    from .reader.browser import BrowserDriver
+    from .reader.config import default_browser_channel
+    from .reader.coordinator import Coordinator
+    from .reader.locking import ProfileLock
+    from .reader.storage import Store as ReaderStore
+    from .reader.web import create_app as create_reader_app
+
+    reader_dir.mkdir(parents=True, exist_ok=True)
+    with ProfileLock(reader_dir / "profile.lock"):
+        store = ReaderStore(reader_dir / "reader.sqlite3")
+        try:
+            browser = BrowserDriver(
+                reader_dir / "browser-profile",
+                channel=args.browser or default_browser_channel(),
+                executable_path=args.executable_path,
+                headless=args.headless,
+            )
+            coordinator = Coordinator(store, browser)
+            yield create_reader_app(coordinator, port=port), coordinator.shutdown
+        finally:
+            store.close()
+
+
+def _serve(data_dir: Path, args) -> int:
+    import uvicorn
+
+    from .reader.models import ReaderError
+    from .web import create_app
+
+    reader_app = None
+    reader_shutdown = None
+    stack = ExitStack()
+    if not args.no_reader:
+        reader_dir = _reader_data_dir(
+            data_dir, args.reader_data_dir, allow_legacy=args.data_dir is None)
+        try:
+            reader_app, reader_shutdown = stack.enter_context(
+                _reader_bundle(reader_dir, args.port, args))
+        except ReaderError as error:
+            print(f"Reader workbench disabled: {error.code}.", file=sys.stderr)
+        except OSError:
+            print("Reader workbench disabled: its data directory is unavailable.", file=sys.stderr)
+    try:
+        uvicorn.run(
+            create_app(data_dir, reader_app=reader_app, reader_shutdown=reader_shutdown),
+            host="127.0.0.1",
+            port=args.port,
+            access_log=False,
+        )
+    finally:
+        stack.close()
+    return 0
+
+
 def main(argv=None) -> int:
     # pythonw has no console streams; Uvicorn's formatter still calls isatty().
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    reader_index = _reader_command_index(tokens)
+    if reader_index is not None:
+        return _delegate_reader(tokens, reader_index)
     args = parser().parse_args(argv)
     data_dir = args.data_dir or default_data_dir()
     try:
@@ -86,10 +211,7 @@ def main(argv=None) -> int:
         if args.command == "serve":
             if not 1024 <= args.port <= 65535:
                 raise ValueError("Invalid port")
-            import uvicorn
-            from .web import create_app
-            uvicorn.run(create_app(data_dir), host="127.0.0.1", port=args.port, access_log=False)
-            return 0
+            return _serve(data_dir, args)
         if args.command == "renew":
             from .rainyun_points import RainyunClient, RainyunError, api_key, plan_renewals
 

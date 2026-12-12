@@ -267,6 +267,23 @@ Turnstile token 不是签到回执，不等于绕过整页 Cloudflare；首版�
 - 关闭网页只关闭界面，不会停止服务或撤回已发出的签到。停止服务也不等于卸载计划任务。
 - 尽量等待当前工作结束再关闭；若中断发生在请求途中，保留 pending 并通过后续只读查询核对。
 
+## 阅读工作台（LinuxDo Reader）
+
+本仓库同时包含原有的 LinuxDo 有限阅读助手，已并为一个应用：同一个 `.venv`、同一个
+`daily-checkin` 命令、同一个只绑 `127.0.0.1` 的工作台。
+
+- `daily-checkin serve` 启动统一工作台：签到在 `/`，阅读在 `/reader/`，两页可互相切换。
+- `daily-checkin reader ...` 保留阅读端原有子命令：`serve`、`status`、`run-once`、`watch-wake`，
+  参数与读取规则不变；`linuxdo-reader` 作为兼容入口仍可单独使用。
+- 阅读数据默认放在 `<data-dir>/reader`（数据库 `reader.sqlite3`、专用浏览器 profile、锁）；
+  找不到该目录且存在旧的 LinuxDoReader 目录时会沿用它，以保留已登录状态。
+- 阅读仍是显式启用、有限时长、可随时中断；不做保活、不自动重试、不伪造阅读。
+  真实站点兼容性与阅读计数仍需账号层面验收，详见 [docs/reader/](docs/reader/README.md)。
+
+统一工作台会持有阅读专用 profile 锁直到退出；此时自动阅读单轮会以 `profile_locked` 跳过，
+先关闭 `serve` 再执行自动任务。阅读端未启动（锁被占用或 `--no-reader`）时，`/reader/`
+返回说明页，签到工作台不受影响。
+
 ## 数据与安全边界
 
 Windows 默认目录为 `%LOCALAPPDATA%\DailyCheckin`；POSIX 使用 `$XDG_DATA_HOME/daily-checkin`，未设置时为 `~/.local/share/daily-checkin`。
@@ -288,6 +305,7 @@ OAuth、2FA、浏览器沙箱、网络出口与长期会话仍需按实际站点
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m compileall -q src
 node --check src/daily_checkin/static/app.js
+node --check src/daily_checkin/reader/static/app.js
 ```
 
 UI 的 JavaScript 行为测试使用离线 DOM/fetch 边界，需要 Node.js；没有 Node.js 会跳过该部分，不等于已验收浏览器交互。

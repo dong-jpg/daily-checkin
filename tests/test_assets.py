@@ -762,4 +762,4 @@ def test_source_distribution_includes_local_entrypoints_and_docs():
     assert "include start.cmd requirements-dev.lock" in manifest
     assert "recursive-include scripts *.ps1" in manifest
     assert "recursive-include docs *.md" in manifest
-    assert "include tests/ui_fixture_server.py" in manifest
+    assert "recursive-include tests *.py *.html" in manifest
