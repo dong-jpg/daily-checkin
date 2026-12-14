@@ -20,6 +20,9 @@ dependencies = [
 dev = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2", "ruff>=0.9,<1", "build>=1,<2"]
 # Only the ChromeDriver channel needs this; the default Playwright channel does not.
 selenium = ["selenium>=4.20,<5"]
+# The optional Rainyun Tencent icon-click captcha solver needs these; without them
+# the login fails closed and asks for one manual login instead.
+slider = ["ddddocr>=1.5", "opencv-python>=4.9"]
 
 [project.scripts]
 daily-checkin = "daily_checkin.cli:main"

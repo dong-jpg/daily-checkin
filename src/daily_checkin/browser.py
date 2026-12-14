@@ -1001,7 +1001,20 @@ class BrowserTransport:
             except Exception:
                 return False
             if slider is not None:
-                raise CheckinError("needs_verification", "A slider challenge must be completed by a person")
+                from . import rainyun_slider
+
+                # The ported reference solver is optional and can only help:
+                # whatever it did, a still-mounted slider keeps the
+                # fail-closed promise, and a vanished one lets the login settle.
+                if rainyun_slider.enabled():
+                    rainyun_slider.solve(self.page, deadline=deadline)
+                try:
+                    slider = self.page.query_selector(_RAINYUN_SLIDER)
+                except Exception:
+                    return False
+                if slider is not None:
+                    raise CheckinError("needs_verification", "A slider challenge must be completed by a person")
+                continue
             if urlsplit(self.page.url).path != self.site.login_path:
                 return True
             if not verification:

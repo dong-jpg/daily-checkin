@@ -2,9 +2,9 @@
 
 Credentials never reach the database, the UI, the logs or a task argument: they
 are read here, handed to one page action, and dropped. The reference
-implementation's Tencent slider solver is deliberately not ported -- when a
-slider appears this module fails closed and asks for one manual login instead of
-attempting an unverified drag.
+implementation's Tencent icon-click solver lives in rainyun_slider; without its
+optional dependencies a slider still fails closed and asks for one manual login
+instead of attempting an unverified click.
 """
 
 import os

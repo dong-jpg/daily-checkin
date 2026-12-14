@@ -29,13 +29,15 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--execute", action="store_true")
     run.add_argument("--renew", action="store_true",
                      help="Append a Rainyun point-renewal report; --execute also spends points")
-    run.add_argument("--renew-product-type", action="append", default=None)
+    run.add_argument("--renew-product-type", action="append", default=None,
+                     help="Limit renewal to these product types; defaults to every known type")
     login = actions.add_parser("login", help="Open the tool-owned browser for interactive site login")
     login.add_argument("site")
     login.add_argument("--timeout", type=int, default=300)
     renew = actions.add_parser("renew", help="Report Rainyun point renewal; --execute spends points")
     renew.add_argument("--execute", action="store_true")
-    renew.add_argument("--product-type", action="append", default=None)
+    renew.add_argument("--product-type", action="append", default=None,
+                       help="Limit renewal to these product types; defaults to every known type")
     renew.add_argument("--days", type=int, default=7)
     renew.add_argument("--threshold-days", type=int, default=3)
     renew.add_argument("--min-reserve", type=int, default=5000)
@@ -179,7 +181,7 @@ def _renewal_report(args, *, execute: bool) -> dict:
         return {"error": "Set DAILY_CHECKIN_RAINYUN_API_KEY to report Rainyun renewals."}
     try:
         return plan_renewals(RainyunClient(key),
-                             product_types=args.renew_product_type or ("rcs",),
+                             product_types=args.renew_product_type,
                              execute=execute)
     except RainyunError as error:
         return {"error": str(error)}
@@ -250,7 +252,7 @@ def main(argv=None) -> int:
                 print("Set DAILY_CHECKIN_RAINYUN_API_KEY to report or renew Rainyun points.", file=sys.stderr)
                 return 2
             try:
-                report = plan_renewals(RainyunClient(key), product_types=args.product_type or ("rcs",),
+                report = plan_renewals(RainyunClient(key), product_types=args.product_type,
                                        days=args.days, threshold_days=args.threshold_days,
                                        min_reserve=args.min_reserve, blacklist=args.blacklist or (),
                                        max_renewals=args.max_renewals, execute=args.execute)

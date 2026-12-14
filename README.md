@@ -154,7 +154,9 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
 
 - 页面状态读不到 → `needs_login` / `uncertain`，**绝不在状态未知时点按钮**。
 - 点了按钮但页面没有确认 → `uncertain`（可能已生效），之后只核对、不重投。
-- 自动登录每个浏览器会话最多一次；检测到腾讯滑块直接失败关闭，提示手动登录一次。
+- 自动登录每个浏览器会话最多一次；遇到腾讯点选验证码时，装了可选求解器
+  （`pip install -e ".[slider]"`，即 `ddddocr` + `opencv-python`）就自动识别点击，
+  没装、识别不了或被 `DAILY_CHECKIN_RAINYUN_SLIDER=0` 关闭时失败关闭，提示手动登录一次。
 - 回执里的奖励是脚本实际领取的「500 积分」选项，不是余额差推算。
 
 ### Altare（第 19 个内置站点）
@@ -189,11 +191,14 @@ Altare 控制台的每日奖励页（`/billing/rewards/daily`）每个 **UTC 日
 
 ```powershell
 # 只读报告
-.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir renew --product-type rcs
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir renew
 # 显式许可消耗积分
-.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir renew --product-type rcs --execute
+.\.venv\Scripts\python.exe -m daily_checkin --data-dir $DataDir renew --execute
 ```
 
+默认覆盖全部已知产品类型（rcs/rgs/rcd/rdb/robs/rbal/rpk/rvm/rtt/rap，不限机房），
+每次续 7 天、剩余不足 `--threshold-days`（默认 3 天）才触发；`--product-type` 可收窄范围。
+某个类型查询失败只跳过并记录原因，不影响其它类型。
 按顺序判定并写明原因，任一条命中都**不会扣分**：到期时间读不到、剩余天数高于 `--threshold-days`、
 命中 `--blacklist`、该天数没有积分价格、`当前积分 − 价格 < --min-reserve`、超过 `--max-renewals`。
 API Key 只从 `DAILY_CHECKIN_RAINYUN_API_KEY` 读取。

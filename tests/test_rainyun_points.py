@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from daily_checkin.rainyun_points import (
+    PRODUCT_TYPES,
     RainyunClient,
     RainyunError,
     expiry_days,
@@ -37,6 +38,33 @@ def routes(*, points=20000, instances=(11,), detail=EXPIRES):
     for instance_id in instances:
         table[("GET", f"/product/rcs/{instance_id}/")] = detail
     return table
+
+
+def test_the_default_plan_covers_every_known_product_type():
+    client, calls = make_client(routes())
+    report = plan_renewals(client, now=NOW)
+    assert tuple(report["product_types"]) == PRODUCT_TYPES
+    listed = [path for method, path, _ in calls if path == "/product/id_list"]
+    assert len(listed) == len(PRODUCT_TYPES)
+
+
+def test_one_failed_product_type_is_skipped_not_fatal():
+    def handler(request):
+        if request.url.path == "/user/":
+            return httpx.Response(200, json={"code": 200, "data": {"ID": 7, "Points": 20000}})
+        if request.url.path == "/product/id_list":
+            if request.url.params.get("product_type") == "broken":
+                return httpx.Response(200, json={"code": 400, "message": "unknown type"})
+            return httpx.Response(200, json={"code": 200, "data": {"rcs": [11]}})
+        return httpx.Response(200, json={"code": 200, "data": EXPIRES})
+
+    client = RainyunClient("test-key", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    report = plan_renewals(client, product_types=("rcs", "broken"), execute=True, now=NOW)
+    assert report["executed"] == 1
+    assert report["errors"] == 0
+    assert report["renewals"][0]["action"] == "renewed"
+    assert report["renewals"][1]["action"] == "skipped"
+    assert "unknown type" in report["renewals"][1]["reason"]
 
 
 def test_a_dry_run_reports_the_plan_without_spending_points():

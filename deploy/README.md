@@ -16,7 +16,9 @@ python3 -m daily_checkin --data-dir ~/.local/share/daily-checkin init
 python3 -m daily_checkin --data-dir ~/.local/share/daily-checkin login rainyun   # 手动登录一次并绑定身份
 ```
 
-`login rainyun` 会开有头窗口：先尝试环境变量里的账号密码，遇到滑块就等你手动完成。
+`login rainyun` 会开有头窗口：先尝试环境变量里的账号密码；遇到腾讯点选验证码时，装了
+`pip install -e ".[slider]"`（`ddddocr` + `opencv-python`）会自动识别点击，没装或识别失败
+就等你手动完成（`DAILY_CHECKIN_RAINYUN_SLIDER=0` 可强制关闭求解器）。
 
 已有数据库升级上来时，雨云不会自动出现：**先跑一次 `init`**（只合并内置站点，不会覆盖绑定或设置），
 再用 `list` 确认 `rainyun` 已收录。
@@ -112,12 +114,13 @@ ChromeDriver 通道照搬参考实现（LMTXQ/Rainyun-QingLong, MIT）的 clean 
 - `cdc_*` 的清理必须跑在页面脚本之前，所以走
   `Page.addScriptToEvaluateOnNewDocument` 注入。
 
-它不做的：不破解验证码、不伪造指纹、不摘 CDP。站点若再收紧（比如又出现
-`instr_blocked`），这一通道会退回和 Playwright 一样的行为——报
+它不做的：不伪造指纹、不摘 CDP。验证码不在这条通道里解——由可选的 `slider`
+求解器（`rainyun_slider`，参考实现的 ddddocr + OpenCV 点选识别）在登录时处理；
+站点若再收紧（比如又出现 `instr_blocked`），这条通道会退回和 Playwright 一样的行为——报
 `needs_verification`，由人在 `DISPLAY=:1` 的浏览器里点一次。真遇到就把
 控制台那行原文记进本节，再回来看 `rainyun_cap.py`。
 
-`login rainyun` 仍然走 Playwright（滑块要人看着），两条通道共用
+`login rainyun` 仍然走 Playwright（没装 `slider` 求解器时点选验证码要人看着），两条通道共用
 `<数据目录>/browser-profile`，所以登录态互通。
 
 ## 7. 阅读工作台（可选）

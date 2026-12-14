@@ -93,6 +93,21 @@ def test_run_renew_wraps_results_and_lets_execute_spend(tmp_path, capsys, monkey
     assert seen == {"product_types": ["rgs"], "execute": True}
 
 
+def test_run_renew_without_product_types_defaults_to_every_known_type(tmp_path, capsys, monkeypatch):
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    seen = {}
+
+    def fake_plan(client, *, product_types, execute):
+        seen["product_types"] = product_types
+        return {"points": 1, "points_after": 1, "executed": 0, "errors": 0,
+                "product_types": list(product_types or ()), "renewals": []}
+
+    monkeypatch.setattr("daily_checkin.rainyun_points.api_key", lambda: "key")
+    monkeypatch.setattr("daily_checkin.rainyun_points.plan_renewals", fake_plan)
+    assert main(["--data-dir", str(tmp_path), "run", "--renew"]) == 0
+    assert seen["product_types"] is None
+
+
 def test_run_renew_without_api_key_reports_error(tmp_path, capsys, monkeypatch):
     _fake_runner(monkeypatch, [RunResult("test", "success")])
     monkeypatch.setattr("daily_checkin.rainyun_points.api_key", lambda: None)

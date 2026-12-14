@@ -14,6 +14,10 @@ import httpx
 
 BASE_URL = "https://api.v2.rainyun.com"
 API_KEY_ENV = "DAILY_CHECKIN_RAINYUN_API_KEY"
+#: Every Rainyun product type an account may own (2026-12-14 API probe: each
+#: answers 200 to /product/id_list). Renewal checks all of them by default --
+#: no product or datacenter is singled out.
+PRODUCT_TYPES = ("rcs", "rgs", "rcd", "rdb", "robs", "rbal", "rpk", "rvm", "rtt", "rap")
 _PRODUCT_TYPE = re.compile(r"[a-z]{2,8}")
 _ID_FIELDS = ("ID", "id", "UserId", "user_id", "Uid", "uid")
 _ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -179,11 +183,12 @@ def renew_price(detail: dict, days: int) -> int | None:
     return int(value)
 
 
-def plan_renewals(client: RainyunClient, *, product_types=("rcs",), days: int = 7,
+def plan_renewals(client: RainyunClient, *, product_types=None, days: int = 7,
                   threshold_days: int = 3, min_reserve: int = 5000, blacklist=(),
                   max_renewals: int = 5, execute: bool = False,
                   now: datetime | None = None) -> dict:
     """Report, and only when execute is set perform, one renewal per instance."""
+    product_types = tuple(product_types) if product_types is not None else PRODUCT_TYPES
     days = _days(days)
     if type(threshold_days) is not int or not 0 <= threshold_days <= 365:
         raise RainyunError("Invalid renewal threshold")
@@ -197,7 +202,16 @@ def plan_renewals(client: RainyunClient, *, product_types=("rcs",), days: int = 
     report = {"points": available, "points_after": available, "executed": 0, "errors": 0,
               "product_types": list(product_types), "renewals": []}
     for product_type in product_types:
-        for instance_id in client.instances(product_type):
+        try:
+            instance_ids = client.instances(product_type)
+        except RainyunError as error:
+            # One unknown or unreachable product type never aborts the whole
+            # report; the other types still get their renewal check.
+            report["renewals"].append({"instance_id": None, "product_type": product_type,
+                                        "action": "skipped", "reason": str(error),
+                                        "days_left": None, "points_cost": 0})
+            continue
+        for instance_id in instance_ids:
             entry = {"instance_id": instance_id, "product_type": product_type,
                      "action": "skipped", "reason": "", "days_left": None,
                      "points_cost": 0}
