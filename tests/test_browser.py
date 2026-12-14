@@ -1573,6 +1573,17 @@ def test_factory_explicitly_enables_chromium_sandbox(tmp_path, monkeypatch):
     assert runtime.launches[0][1].get("chromium_sandbox") is True
 
 
+def test_sandbox_opt_out_requires_an_explicit_truthy_value(tmp_path, monkeypatch):
+    for value in ("", "0", "off", "no", "false"):
+        monkeypatch.setenv("DAILY_CHECKIN_BROWSER_NO_SANDBOX", value)
+        assert browser_module().browser_sandbox() is True
+    runtime = install_runtime(monkeypatch)
+    monkeypatch.setenv("DAILY_CHECKIN_BROWSER_NO_SANDBOX", "1")
+    with browser_module().BrowserFactory(tmp_path).open(SITE):
+        pass
+    assert runtime.launches[0][1].get("chromium_sandbox") is False
+
+
 def test_real_chromium_launch_does_not_disable_the_sandbox(tmp_path, monkeypatch):
     launch = BrowserType.launch_persistent_context
 

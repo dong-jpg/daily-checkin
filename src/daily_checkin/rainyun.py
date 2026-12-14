@@ -100,6 +100,14 @@ class RainyunAdapter:
         # One attempt per browser session is allowed, never a retry loop.
         if self.site.login_method == "rainyun-auto":
             try:
+                # A live session can sit on a page that shows none of the earn
+                # page's state: the login page redirects to the dashboard when
+                # the browser is already signed in. The earn page is opened
+                # before the session is judged expired.
+                self.transport.open_checkin_page()
+                state = state_from_page(self.transport.read_site_state())
+                if state["authenticated"]:
+                    return state
                 if self.transport.auto_login() == "logged_in":
                     self.transport.open_checkin_page()
                     state = state_from_page(self.transport.read_site_state())

@@ -352,6 +352,7 @@ _RAINYUN_LOGIN_FILL = r"""(p) => {
 _RAINYUN_SLIDER = "#tcaptcha_iframe_dy"
 _BROWSER_CHANNEL = "DAILY_CHECKIN_BROWSER_CHANNEL"
 _BROWSER_HEADLESS = "DAILY_CHECKIN_BROWSER_HEADLESS"
+_BROWSER_NO_SANDBOX = "DAILY_CHECKIN_BROWSER_NO_SANDBOX"
 _CHANNEL_NAME = re.compile(r"[a-z]{3,16}")
 _TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
@@ -382,6 +383,16 @@ def browser_headless(default: bool) -> bool:
     if value in _TRUTHY:
         return True
     return default
+
+
+def browser_sandbox() -> bool:
+    """Chromium sandboxing stays on unless an operator opts out explicitly.
+
+    A container that forbids user namespaces cannot create the sandbox at all,
+    so this switch is the only way to start the dedicated browser there. It is
+    never inferred from the environment or the site: silence keeps the sandbox.
+    """
+    return os.environ.get(_BROWSER_NO_SANDBOX, "").strip().lower() not in _TRUTHY
 
 
 def _origin(url: str) -> str:
@@ -1239,7 +1250,7 @@ class BrowserFactory:
                 runtime = sync_playwright().start()
                 channel = browser_channel()
                 context = runtime.chromium.launch_persistent_context(
-                    str(profile), headless=headless, chromium_sandbox=True,
+                    str(profile), headless=headless, chromium_sandbox=browser_sandbox(),
                     service_workers="block", accept_downloads=False,
                     args=["--disable-background-networking", "--no-first-run", "--disable-session-crashed-bubble"],
                     **({"channel": channel} if channel else {}),

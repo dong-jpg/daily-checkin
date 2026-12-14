@@ -64,6 +64,66 @@ def test_remove_unknown_site_fails_without_inventing_results(tmp_path, capsys):
     assert "removed" not in capsys.readouterr().out
 
 
+def _fake_runner(monkeypatch, results):
+    class FakeRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, site_ids=None, *, execute=False):
+            return results
+
+    monkeypatch.setattr("daily_checkin.cli.Runner", FakeRunner)
+
+
+def test_run_renew_wraps_results_and_lets_execute_spend(tmp_path, capsys, monkeypatch):
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    seen = {}
+
+    def fake_plan(client, *, product_types, execute):
+        seen["product_types"], seen["execute"] = product_types, execute
+        return {"points": 6500, "points_after": 6500, "executed": 0, "errors": 0,
+                "product_types": list(product_types), "renewals": []}
+
+    monkeypatch.setattr("daily_checkin.rainyun_points.api_key", lambda: "key")
+    monkeypatch.setattr("daily_checkin.rainyun_points.plan_renewals", fake_plan)
+    assert main(["--data-dir", str(tmp_path), "run", "--renew",
+                 "--renew-product-type", "rgs", "--execute"]) == 0
+    out = capsys.readouterr().out
+    assert '"renewal"' in out and '"results"' in out and '"points": 6500' in out
+    assert seen == {"product_types": ["rgs"], "execute": True}
+
+
+def test_run_renew_without_api_key_reports_error(tmp_path, capsys, monkeypatch):
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    monkeypatch.setattr("daily_checkin.rainyun_points.api_key", lambda: None)
+    assert main(["--data-dir", str(tmp_path), "run", "--renew"]) != 0
+    out = capsys.readouterr().out
+    assert "DAILY_CHECKIN_RAINYUN_API_KEY" in out and '"results"' in out
+
+
+def test_run_sends_digest_when_webhook_configured(tmp_path, capsys, monkeypatch):
+    _fake_runner(monkeypatch, [RunResult("alpha", "success"), RunResult("beta", "needs_login")])
+    monkeypatch.setenv("DAILY_CHECKIN_NOTIFY_WEBHOOK", "https://example.test/hook")
+    sent = []
+
+    def fake_send(url, title, body):
+        sent.append((url, title, body))
+        return True
+
+    monkeypatch.setattr("daily_checkin.notify.send", fake_send)
+    assert main(["--data-dir", str(tmp_path), "run"]) != 0
+    assert sent and sent[0][0] == "https://example.test/hook"
+    assert "1 ok, 1 need attention" in sent[0][1] and "beta: needs_login" in sent[0][2]
+
+
+def test_run_digest_failure_never_fails_the_run(tmp_path, capsys, monkeypatch):
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    monkeypatch.setenv("DAILY_CHECKIN_NOTIFY_WEBHOOK", "https://example.test/hook")
+    monkeypatch.setattr("daily_checkin.notify.send", lambda url, title, body: False)
+    assert main(["--data-dir", str(tmp_path), "run"]) == 0
+    assert "webhook" in capsys.readouterr().err
+
+
 def test_pythonw_missing_streams_do_not_break_uvicorn(tmp_path, monkeypatch):
     import sys
     import uvicorn

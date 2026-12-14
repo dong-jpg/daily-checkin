@@ -27,6 +27,9 @@ def parser() -> argparse.ArgumentParser:
     run = actions.add_parser("run", help="Read status; --execute explicitly permits check-in")
     run.add_argument("--site", action="append", default=None)
     run.add_argument("--execute", action="store_true")
+    run.add_argument("--renew", action="store_true",
+                     help="Append a Rainyun point-renewal report; --execute also spends points")
+    run.add_argument("--renew-product-type", action="append", default=None)
     login = actions.add_parser("login", help="Open the tool-owned browser for interactive site login")
     login.add_argument("site")
     login.add_argument("--timeout", type=int, default=300)
@@ -167,6 +170,33 @@ def _serve(data_dir: Path, args) -> int:
     return 0
 
 
+def _renewal_report(args, *, execute: bool) -> dict:
+    """The daily run's renewal section; API problems become a report, not a crash."""
+    from .rainyun_points import RainyunClient, RainyunError, api_key, plan_renewals
+
+    key = api_key()
+    if key is None:
+        return {"error": "Set DAILY_CHECKIN_RAINYUN_API_KEY to report Rainyun renewals."}
+    try:
+        return plan_renewals(RainyunClient(key),
+                             product_types=args.renew_product_type or ("rcs",),
+                             execute=execute)
+    except RainyunError as error:
+        return {"error": str(error)}
+
+
+def _notify(payload, renewal=None) -> None:
+    """Send the run digest when a webhook is configured; never fail the run."""
+    from .notify import configured_webhook, digest, send
+
+    url = configured_webhook()
+    if url is None:
+        return
+    title, body = digest(payload, renewal)
+    if not send(url, title, body):
+        print("The notification webhook did not accept the digest.", file=sys.stderr)
+
+
 def main(argv=None) -> int:
     # pythonw has no console streams; Uvicorn's formatter still calls isatty().
     for name in ("stdout", "stderr"):
@@ -239,8 +269,17 @@ def main(argv=None) -> int:
             _print({"site_id": args.site, "state": "logged_in", "message": "Site identity verified and bound."})
             return 0
         results = runner.run(args.site, execute=args.execute)
-        _print([asdict(result) for result in results])
-        return 0 if all(result.state in {"success", "already", "ready", "skipped"} for result in results) else 1
+        payload = [asdict(result) for result in results]
+        ok = all(result.state in {"success", "already", "ready", "skipped"} for result in results)
+        renewal = None
+        if args.renew:
+            renewal = _renewal_report(args, execute=args.execute)
+            ok = ok and not renewal.get("error") and not renewal.get("errors")
+            _print({"results": payload, "renewal": renewal})
+        else:
+            _print(payload)
+        _notify(payload, renewal)
+        return 0 if ok else 1
     except BusyError:
         print("Another check-in or login process is running.", file=sys.stderr)
         return 3

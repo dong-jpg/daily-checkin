@@ -92,6 +92,40 @@ def test_the_channel_is_opt_in(monkeypatch):
     assert rainyun_cap.selected() is False
 
 
+def test_the_sandbox_stays_on_unless_the_opt_out_is_explicit(monkeypatch, tmp_path):
+    pytest.importorskip("selenium")
+    from selenium import webdriver
+
+    captured = {}
+
+    class FakeService:
+        def __init__(self, *, executable_path=None):
+            pass
+
+    class StartedDriver(Driver):
+        def set_script_timeout(self, value):
+            pass
+
+    def fake_chrome(*, service=None, options=None):
+        captured[options] = list(options.arguments)
+        return StartedDriver()
+
+    monkeypatch.setattr(rainyun_cap, "driver_path", lambda: "/usr/bin/chromedriver")
+    monkeypatch.setattr(rainyun_cap, "browser_binary", lambda: "/usr/bin/chromium")
+    monkeypatch.setattr(webdriver, "Chrome", fake_chrome)
+    monkeypatch.setattr(webdriver.chrome.service, "Service", FakeService)
+
+    monkeypatch.setenv("DAILY_CHECKIN_BROWSER_NO_SANDBOX", "")
+    CapBrowser(rainyun_site(), tmp_path / "p1").start()
+    monkeypatch.setenv("DAILY_CHECKIN_BROWSER_NO_SANDBOX", "1")
+    CapBrowser(rainyun_site(), tmp_path / "p2").start()
+    for options, arguments in captured.items():
+        if "--user-data-dir=%s" % (tmp_path / "p1") in arguments:
+            assert "--no-sandbox" not in arguments
+        else:
+            assert "--no-sandbox" in arguments
+
+
 def test_the_window_has_to_fit_the_screen():
     assert rainyun_cap.fits((1920, 1080)) is True
     assert rainyun_cap.fits(rainyun_cap.WINDOW) is True

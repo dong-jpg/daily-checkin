@@ -252,6 +252,12 @@ class CapBrowser:
             options.add_argument("--disable-background-timer-throttling")
             options.add_argument("--disable-backgrounding-occluded-windows")
             options.add_argument("--disable-renderer-backgrounding")
+            # The same explicit opt-out as the Playwright channel: a container
+            # that forbids user namespaces cannot create the sandbox at all.
+            from .browser import browser_sandbox
+
+            if not browser_sandbox():
+                options.add_argument("--no-sandbox")
             # Chrome's own automation marker; see the module docstring.
             options.add_argument("--disable-blink-features=AutomationControlled")
             options.add_experimental_option("excludeSwitches", ["enable-automation"])

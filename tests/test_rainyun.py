@@ -160,14 +160,26 @@ def test_submit_never_clicks_an_already_signed_page():
 
 
 def test_an_expired_session_logs_in_once_and_reopens_the_page():
-    page = Page([ANONYMOUS, UNSIGNED], login="logged_in")
+    page = Page([ANONYMOUS, ANONYMOUS, UNSIGNED], login="logged_in")
     assert RainyunAdapter(rainyun_site(), page).status(DAY).state == "due"
-    assert page.calls == ["read", "login", "open", "read"]
+    assert page.calls == ["read", "open", "read", "login", "open", "read"]
+
+
+def test_an_authenticated_session_is_recognized_after_a_login_redirect(monkeypatch):
+    from daily_checkin import rainyun_points
+
+    # The login page redirects an already signed-in browser to the dashboard,
+    # which carries none of the earn page's state, so the earn page is opened
+    # before the session is judged expired.
+    monkeypatch.setattr(rainyun_points, "account_id", lambda: "42")
+    page = Page([ANONYMOUS, UNSIGNED])
+    assert RainyunAdapter(rainyun_site(), page).identity() == Identity("42")
+    assert page.calls == ["read", "open", "read"]
 
 
 @pytest.mark.parametrize("login", ["needs_verification", CheckinError("needs_verification", "slider")])
 def test_a_failed_login_reports_needs_login_without_clicking(login):
-    page = Page([ANONYMOUS], login=login)
+    page = Page([ANONYMOUS, ANONYMOUS], login=login)
     with pytest.raises(CheckinError) as error:
         RainyunAdapter(rainyun_site(), page).submit(DAY)
     assert error.value.state == "needs_login"
@@ -175,11 +187,11 @@ def test_a_failed_login_reports_needs_login_without_clicking(login):
 
 
 def test_a_session_without_credentials_is_not_retried_forever():
-    page = Page([ANONYMOUS, ANONYMOUS], login="logged_in")
+    page = Page([ANONYMOUS, ANONYMOUS, ANONYMOUS], login="logged_in")
     with pytest.raises(CheckinError) as error:
         RainyunAdapter(rainyun_site(), page).status(DAY)
     assert error.value.state == "needs_login"
-    assert page.calls == ["read", "login", "open", "read"]
+    assert page.calls == ["read", "open", "read", "login", "open", "read"]
 
 
 def test_identity_needs_an_api_key(monkeypatch):
