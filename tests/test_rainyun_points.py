@@ -85,14 +85,6 @@ def test_execute_sends_exactly_the_reference_body():
     assert json.loads(posts[0][2]) == {"duration_day": 7, "product_id": 11, "product_type": "rcs"}
 
 
-def test_the_reserve_blocks_a_renewal():
-    client, calls = make_client(routes(points=6000))
-    report = plan_renewals(client, product_types=("rcs",), execute=True, now=NOW)
-    assert report["renewals"][0]["action"] == "skipped"
-    assert "reserve" in report["renewals"][0]["reason"]
-    assert all(method != "POST" for method, _, _ in calls)
-
-
 def test_a_blacklisted_instance_is_skipped():
     client, calls = make_client(routes())
     report = plan_renewals(client, product_types=("rcs",), blacklist=["11"], execute=True, now=NOW)

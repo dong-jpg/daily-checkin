@@ -2,8 +2,7 @@
 
 The API lives on api.v2.rainyun.com and authenticates with an x-api-key header,
 so it is deliberately kept outside the browser channel. Every decision here
-defaults to "skip": points are only spent when a price is known and the
-post-renewal balance stays above the configured reserve.
+defaults to "skip": points are only spent when a price is known.
 """
 
 import os
@@ -184,7 +183,7 @@ def renew_price(detail: dict, days: int) -> int | None:
 
 
 def plan_renewals(client: RainyunClient, *, product_types=None, days: int = 7,
-                  threshold_days: int = 3, min_reserve: int = 5000, blacklist=(),
+                  threshold_days: int = 3, blacklist=(),
                   max_renewals: int = 5, execute: bool = False,
                   now: datetime | None = None) -> dict:
     """Report, and only when execute is set perform, one renewal per instance."""
@@ -192,8 +191,6 @@ def plan_renewals(client: RainyunClient, *, product_types=None, days: int = 7,
     days = _days(days)
     if type(threshold_days) is not int or not 0 <= threshold_days <= 365:
         raise RainyunError("Invalid renewal threshold")
-    if type(min_reserve) is not int or not 0 <= min_reserve <= 2**63 - 1:
-        raise RainyunError("Invalid point reserve")
     if type(max_renewals) is not int or not 1 <= max_renewals <= 50:
         raise RainyunError("Invalid renewal limit")
     moment = now or datetime.now(timezone.utc)
@@ -237,10 +234,6 @@ def plan_renewals(client: RainyunClient, *, product_types=None, days: int = 7,
             cost = renew_price(detail, days)
             if cost is None:
                 entry["reason"] = f"The API has no {days}-day point price"
-                continue
-            if available - cost < min_reserve:
-                entry["reason"] = (f"A renewal costs {cost} points and would leave "
-                                   f"{available - cost}, below the {min_reserve} reserve")
                 continue
             if report["executed"] >= max_renewals:
                 entry["reason"] = "The renewal limit for this run was reached"

@@ -40,7 +40,6 @@ def parser() -> argparse.ArgumentParser:
                        help="Limit renewal to these product types; defaults to every known type")
     renew.add_argument("--days", type=int, default=7)
     renew.add_argument("--threshold-days", type=int, default=3)
-    renew.add_argument("--min-reserve", type=int, default=5000)
     renew.add_argument("--blacklist", action="append", default=None)
     renew.add_argument("--max-renewals", type=int, default=5)
     serve = actions.add_parser(
@@ -254,7 +253,7 @@ def main(argv=None) -> int:
             try:
                 report = plan_renewals(RainyunClient(key), product_types=args.product_type,
                                        days=args.days, threshold_days=args.threshold_days,
-                                       min_reserve=args.min_reserve, blacklist=args.blacklist or (),
+                                       blacklist=args.blacklist or (),
                                        max_renewals=args.max_renewals, execute=args.execute)
             except RainyunError as error:
                 print(str(error), file=sys.stderr)

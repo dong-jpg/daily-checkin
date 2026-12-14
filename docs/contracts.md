@@ -210,8 +210,9 @@ create_app(data_dir, *, runner=None, relay=None) injects the relay into the
 default BrowserFactory so `login_surface == "daily"` sites route through it.
 
 CLI: `python -m daily_checkin [--data-dir PATH] init`, `import-backup PATH`, `list`,
-`remove ID`, `run [--site ID ...] [--execute]`, `login ID [--timeout SECONDS]`,
-`renew [--product-type T ...] [--days N] [--threshold-days N] [--min-reserve N]
+`remove ID`, `run [--site ID ...] [--execute] [--renew] [--renew-product-type T ...]`,
+`login ID [--timeout SECONDS]`,
+`renew [--product-type T ...] [--days N] [--threshold-days N]
 [--blacklist ID ...] [--max-renewals N] [--execute]`, `serve [--port 8769]`. Default data root is LOCALAPPDATA/DailyCheckin on Windows,
 or XDG_DATA_HOME/daily-checkin (fallback ~/.local/share/daily-checkin) on POSIX.
 init loads built-ins, import merges backup metadata, run defaults read-only.
@@ -305,8 +306,9 @@ day boundary is UTC, verified.
 
 ## Point renewal
 
-`renew` is a separate CLI command: it never runs inside `run` and never opens a
-browser. `rainyun_points.RainyunClient` calls `https://api.v2.rainyun.com` with
+`renew` is a separate CLI command that never opens a browser. `run --renew`
+appends the same report to a run — every product type unless
+`--renew-product-type`, and points are spent only when the run executes. `rainyun_points.RainyunClient` calls `https://api.v2.rainyun.com` with
 `x-api-key` taken from `DAILY_CHECKIN_RAINYUN_API_KEY`:
 
 - GET `/user/` -> `data.Points`, `data.ID`
@@ -316,7 +318,7 @@ browser. `rainyun_points.RainyunClient` calls `https://api.v2.rainyun.com` with
 
 `plan_renewals` is read-only unless `execute=True`. Skips, in order: unreadable
 expiry, `days_left > threshold_days`, blacklisted id, no price for the requested
-day count, `available - cost < min_reserve`, `max_renewals` reached. Every entry
+day count, `max_renewals` reached. Every entry
 reports `action`, `reason`, `days_left` and `points_cost`; the report carries
 `points`, `points_after`, `executed` and `errors` (the command exits 1 when
 `errors` is non-zero). Option validation happens before any request, and an

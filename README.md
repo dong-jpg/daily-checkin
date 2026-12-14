@@ -200,7 +200,7 @@ Altare 控制台的每日奖励页（`/billing/rewards/daily`）每个 **UTC 日
 每次续 7 天、剩余不足 `--threshold-days`（默认 3 天）才触发；`--product-type` 可收窄范围。
 某个类型查询失败只跳过并记录原因，不影响其它类型。
 按顺序判定并写明原因，任一条命中都**不会扣分**：到期时间读不到、剩余天数高于 `--threshold-days`、
-命中 `--blacklist`、该天数没有积分价格、`当前积分 − 价格 < --min-reserve`、超过 `--max-renewals`。
+命中 `--blacklist`、该天数没有积分价格、超过 `--max-renewals`。
 API Key 只从 `DAILY_CHECKIN_RAINYUN_API_KEY` 读取。
 
 ## 4. 验证服务：默认不使用
