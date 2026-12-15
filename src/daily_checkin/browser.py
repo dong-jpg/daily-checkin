@@ -1351,7 +1351,13 @@ class BrowserFactory:
                 )
                 # Popup initial requests precede the page's popup event and are
                 # invisible to page.route(). Guard the context before new pages.
-                context.route("**/*", guard_context)
+                # The rainyun family is the exception: request interception stalls
+                # its service worker registration, so the shell never renders
+                # (observed 2026-12-15). Its closed page actions carry the
+                # protection instead, and once the service worker controls the
+                # page, interception would not see its requests anyway.
+                if site.family != "rainyun":
+                    context.route("**/*", guard_context)
                 page = context.new_page()
                 for old_page in context.pages:
                     if old_page is not page:

@@ -1795,3 +1795,6 @@ def test_factory_allows_service_workers_only_for_the_rainyun_shell(tmp_path, mon
         pass
     assert len(runtime.launches) == 1
     assert runtime.launches[0][1]["service_workers"] == "allow"
+    # Interception stalls the SPA's service worker registration, so the
+    # rainyun session installs no context route guard.
+    assert runtime.contexts[0].routes == []
