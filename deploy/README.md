@@ -123,6 +123,31 @@ ChromeDriver 通道照搬参考实现（LMTXQ/Rainyun-QingLong, MIT）的 clean 
 `login rainyun` 仍然走 Playwright（没装 `slider` 求解器时点选验证码要人看着），两条通道共用
 `<数据目录>/browser-profile`，所以登录态互通。
 
+### 2026-12-15 站点更新后的无桌面 VPS 部署要点（华为云 Ubuntu 24.04 实测）
+
+雨云控制台 2026-12-15 的前端更新改了四个行为，全部在一台无桌面 VPS 上实测：
+
+- **`domcontentloaded` 永不触发**：rainyun 家族导航改到 `commit` 就返回，由页面的
+  封闭动作自己轮询就绪状态；
+- **SPA 依赖自己的 Service Worker 才渲染**：rainyun 会话以 `service_workers="allow"`
+  启动（其它家族仍 `block`），并且不能装上下文级路由守卫——一个只放行的
+  `context.route` 就足以卡死 SW 注册、页面永远空白；
+- **签到组件拒绝 headless**：headless 下壳能挂载但徽章/弹窗不渲染，读到的永远是
+  未登录假象。无桌面服务器必须 `DAILY_CHECKIN_BROWSER_HEADLESS=0` + Xvfb
+  （例如 `:99` 1440x900）跑**有头**浏览器；
+- **静态 chunk 可能被对端限速**（实测 2.4MB 的 chunk-vendors 只有 ~10KB/s）：
+  状态读取是两段式的——先最多 240s 等 `#app` 壳挂载，壳出现后再 15s 判定徽章；
+  去掉路由守卫后 Chromium 的 HTTP 缓存能把 chunk 缓住，预热一次后续秒开。
+  首次部署后手动跑一轮让缓存热起来，别把首跑的 `needs_login` 当成配置错误。
+
+续费通道（雨云不向 API Key 开放扣分接口，错误码为「该接口未对 API Key 开放」）：
+`run --renew` 自动优先用已登录网页会话（页面内 fetch + 站点自己的 CSRF 令牌
+`GET /user/csrf` → `X-CSRF-Token`，失败码 10012 自动刷新重试），报告里的
+`channel` 字段标明 `web`/`api`；`renew --web` 显式走网页通道。签到点击在
+ChromeDriver 通道上时，续费会话仍用 Playwright（`BrowserFactory.api_session`）。
+chromedriver 与浏览器大版本必须一致（本例 160.0.8195.19，
+`https://storage.googleapis.com/chrome-for-testing-public/<版本>/linux64/`）。
+
 ## 7. 阅读工作台（可选）
 
 同一个仓库、同一个虚拟环境已经包含阅读端。阅读数据默认放在
