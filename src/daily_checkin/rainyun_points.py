@@ -1,8 +1,11 @@
-"""Rainyun point accounting: renewal is a Python-side API call, never a page action.
+"""Rainyun point accounting: renewal planning shared by two request channels.
 
-The API lives on api.v2.rainyun.com and authenticates with an x-api-key header,
-so it is deliberately kept outside the browser channel. Every decision here
-defaults to "skip": points are only spent when a price is known.
+The API lives on api.v2.rainyun.com. RainyunClient authenticates with an
+x-api-key header; rainyun_web.RainyunWebClient sends the same requests from
+inside the signed-in website page, because the service refuses point spending
+for API keys. plan_renewals accepts either: it only needs points(), instances(),
+detail() and renew(). Every decision here defaults to "skip": points are only
+spent when a price is known.
 """
 
 import os
@@ -109,24 +112,12 @@ class RainyunClient:
         raise RainyunError("The Rainyun account response has no identity field")
 
     def points(self, data: dict | None = None) -> int:
-        data = self.account() if data is None else data
-        value = data.get("Points")
-        if type(value) not in (int, float) or isinstance(value, bool) or value < 0:
-            raise RainyunError("The Rainyun point balance was not recognized")
-        return int(value)
+        return account_points(self.account() if data is None else data)
 
     def instances(self, product_type: str = "rcs") -> list[int]:
         product_type = _product_type(product_type)
         data = self._request("GET", f"/product/id_list?product_type={product_type}")
-        if not isinstance(data, dict):
-            raise RainyunError("The Rainyun instance list was not recognized")
-        ids = data.get(product_type)
-        # The API omits the product type entirely when the account owns none of them.
-        if ids is None:
-            return []
-        if not isinstance(ids, list):
-            raise RainyunError("The Rainyun instance list was not recognized")
-        return [item for item in (_as_id(value) for value in ids) if item is not None]
+        return instance_ids(data, product_type)
 
     def detail(self, product_type: str, instance_id: int) -> dict:
         product_type, instance_id = _product_type(product_type), _instance_id(instance_id)
@@ -145,6 +136,29 @@ def _as_id(value: object) -> int | None:
     if type(value) is int and 0 < value <= 2**53 - 1:
         return value
     return None
+
+
+def account_points(data: object) -> int:
+    """The point balance of an account response shared by both channels."""
+    if not isinstance(data, dict):
+        raise RainyunError("The Rainyun account response was not recognized")
+    value = data.get("Points")
+    if type(value) not in (int, float) or isinstance(value, bool) or value < 0:
+        raise RainyunError("The Rainyun point balance was not recognized")
+    return int(value)
+
+
+def instance_ids(data: object, product_type: str) -> list[int]:
+    """The owned instance ids of one id_list response shared by both channels."""
+    if not isinstance(data, dict):
+        raise RainyunError("The Rainyun instance list was not recognized")
+    ids = data.get(product_type)
+    # The API omits the product type entirely when the account owns none of them.
+    if ids is None:
+        return []
+    if not isinstance(ids, list):
+        raise RainyunError("The Rainyun instance list was not recognized")
+    return [item for item in (_as_id(value) for value in ids) if item is not None]
 
 
 def expiry_days(expires: object, now: datetime) -> int | None:
@@ -182,11 +196,15 @@ def renew_price(detail: dict, days: int) -> int | None:
     return int(value)
 
 
-def plan_renewals(client: RainyunClient, *, product_types=None, days: int = 7,
+def plan_renewals(client, *, product_types=None, days: int = 7,
                   threshold_days: int = 3, blacklist=(),
                   max_renewals: int = 5, execute: bool = False,
                   now: datetime | None = None) -> dict:
-    """Report, and only when execute is set perform, one renewal per instance."""
+    """Report, and only when execute is set perform, one renewal per instance.
+
+    The client is either channel: a RainyunClient on an API key or a
+    rainyun_web.RainyunWebClient on the signed-in page.
+    """
     product_types = tuple(product_types) if product_types is not None else PRODUCT_TYPES
     days = _days(days)
     if type(threshold_days) is not int or not 0 <= threshold_days <= 365:

@@ -1671,3 +1671,91 @@ def test_relay_callback_from_a_foreign_origin_is_refused(tmp_path, monkeypatch):
     with pytest.raises(CheckinError) as caught:
         module.BrowserFactory(tmp_path, relay=relay).login(replace(SITE, login_surface="daily"), timeout=2)
     assert caught.value.state == "needs_login"
+
+
+RAINYUN_SITE = SiteConfig("rainyun", "雨云 RainYun", "https://app.rainyun.com", family="rainyun",
+                          login_path="/auth/login", user_path="", checkin_path="", status_path="",
+                          page_path="/account/reward/earn", login_method="rainyun-auto",
+                          timezone="Asia/Shanghai", timezone_verified=True)
+RAINYUN_PAGE = RAINYUN_SITE.origin + RAINYUN_SITE.page_path
+
+
+def rainyun_transport(page=None):
+    return browser_module().BrowserTransport(RAINYUN_SITE, page or FakePage(url=RAINYUN_PAGE))
+
+
+def test_rainyun_api_sends_the_registered_request_through_the_page():
+    page = FakePage(url=RAINYUN_PAGE)
+    page.result = {"status": 200, "code": 200, "message": None, "data": {"Points": 6500}}
+    instance = rainyun_transport(page)
+    assert instance.rainyun_api("GET", "/user/") == page.result
+    source, payload = page.evaluations[0]
+    assert payload == {"base": "https://api.v2.rainyun.com", "method": "GET",
+                       "path": "/user/", "payload": None}
+    assert "X-CSRF-Token" in source and "/user/csrf" in source and "10012" in source
+
+
+def test_rainyun_api_accepts_a_bounded_query_and_post_payload():
+    page = FakePage(url=RAINYUN_PAGE)
+    page.result = {"status": 200, "code": 200, "message": None, "data": {"rgs": [81359]}}
+    instance = rainyun_transport(page)
+    assert instance.rainyun_api("GET", "/product/id_list?product_type=rgs") == page.result
+    page.result = {"status": 200, "code": 200, "message": None, "data": "88"}
+    assert instance.rainyun_api("POST", "/product/point_renew",
+                                {"duration_day": 7, "product_id": 81359,
+                                 "product_type": "rgs"}) == page.result
+
+
+@pytest.mark.parametrize("method,path,payload", [
+    ("PUT", "/user/", None),
+    ("PATCH", "/product/point_renew", {}),
+    ("GET", "https://api.v2.rainyun.com/user/", None),
+    ("GET", "//api.v2.rainyun.com/user/", None),
+    ("GET", "/user/../../token", None),
+    ("GET", "/user/#fragment", None),
+    ("GET", "/user/?redirect=https://other.example", None),
+    ("POST", "/product/point_renew", "not-a-dict"),
+    ("POST", "/product/point_renew", {"x" * 41: 1}),
+])
+def test_rainyun_api_rejects_unrecognized_requests(method, path, payload):
+    page = FakePage(url=RAINYUN_PAGE)
+    instance = rainyun_transport(page)
+    with pytest.raises(CheckinError) as caught:
+        instance.rainyun_api(method, path, payload)
+    assert caught.value.state == "failed"
+    assert page.evaluations == []
+
+
+def test_rainyun_api_is_closed_to_other_site_families():
+    with pytest.raises(ValueError):
+        transport().rainyun_api("GET", "/user/")
+
+
+def test_rainyun_api_requires_the_rainyun_page_origin():
+    page = FakePage(url="https://other.example/page")
+    with pytest.raises(CheckinError):
+        rainyun_transport(page).rainyun_api("GET", "/user/")
+
+
+def test_rainyun_api_failure_has_a_fixed_safe_message():
+    page = FakePage(url=RAINYUN_PAGE)
+    page.error = RuntimeError("boom https://secret.example/token")
+    with pytest.raises(CheckinError) as caught:
+        rainyun_transport(page).rainyun_api("GET", "/user/")
+    assert caught.value.state == "failed"
+    assert "did not complete" in caught.value.message
+    assert "secret" not in caught.value.message
+
+
+@pytest.mark.parametrize("result", [
+    None, "text", {"code": 200}, {"status": 200.0, "code": 200},
+    {"status": 200, "code": "200"}, {"status": 200, "code": 200, "message": 5},
+    {"status": True, "code": 200},
+])
+def test_rainyun_api_rejects_unrecognized_page_responses(result):
+    page = FakePage(url=RAINYUN_PAGE)
+    page.result = result
+    with pytest.raises(CheckinError) as caught:
+        rainyun_transport(page).rainyun_api("GET", "/user/")
+    assert caught.value.state == "failed"
+    assert "not recognized" in caught.value.message

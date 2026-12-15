@@ -36,6 +36,8 @@ def parser() -> argparse.ArgumentParser:
     login.add_argument("--timeout", type=int, default=300)
     renew = actions.add_parser("renew", help="Report Rainyun point renewal; --execute spends points")
     renew.add_argument("--execute", action="store_true")
+    renew.add_argument("--web", action="store_true",
+                       help="Use the signed-in rainyun website session; opens the dedicated browser")
     renew.add_argument("--product-type", action="append", default=None,
                        help="Limit renewal to these product types; defaults to every known type")
     renew.add_argument("--days", type=int, default=7)
@@ -171,19 +173,62 @@ def _serve(data_dir: Path, args) -> int:
     return 0
 
 
-def _renewal_report(args, *, execute: bool) -> dict:
-    """The daily run's renewal section; API problems become a report, not a crash."""
+def _renewal_report(args, *, execute: bool, store, data_dir) -> dict:
+    """The daily run's renewal section; API problems become a report, not a crash.
+
+    Renewal prefers the signed-in website session -- the service refuses point
+    spending for API keys -- and falls back to the API key channel when no
+    live session exists.
+    """
     from .rainyun_points import RainyunClient, RainyunError, api_key, plan_renewals
 
+    def report(client, channel):
+        try:
+            value = plan_renewals(client, product_types=args.renew_product_type, execute=execute)
+        except RainyunError as error:
+            return {"error": str(error), "channel": channel}
+        value["channel"] = channel
+        return value
+
+    web = _web_renewal(store, data_dir, product_types=args.renew_product_type, execute=execute)
+    if web is not None:
+        return web
     key = api_key()
     if key is None:
         return {"error": "Set DAILY_CHECKIN_RAINYUN_API_KEY to report Rainyun renewals."}
+    return report(RainyunClient(key), "api")
+
+
+def _web_renewal(store, data_dir, *, product_types, execute: bool, plan_options=None):
+    """Renewal through the signed-in rainyun website session, or None.
+
+    The browser opens only when the rainyun site exists and is enabled; any
+    failure -- dead session, busy profile, unreachable page -- means the
+    caller falls back to the API channel instead of failing the run.
+    """
+    from .rainyun_points import RainyunError, plan_renewals
+    from .rainyun_web import RainyunWebClient
+
     try:
-        return plan_renewals(RainyunClient(key),
-                             product_types=args.renew_product_type,
-                             execute=execute)
-    except RainyunError as error:
-        return {"error": str(error)}
+        site = store.get_site("rainyun")
+    except KeyError:
+        return None
+    if not site.enabled:
+        return None
+    from .browser import BrowserFactory
+
+    try:
+        with ProcessLock(Path(store.data_dir) / "execution.lock"):
+            with BrowserFactory(data_dir).open(site) as transport:
+                client = RainyunWebClient(transport)
+                # A dead session must not look like an empty renewal report.
+                client.points()
+                value = plan_renewals(client, product_types=product_types, execute=execute,
+                                      **(plan_options or {}))
+    except (BusyError, CheckinError, RainyunError, OSError):
+        return None
+    value["channel"] = "web"
+    return value
 
 
 def _notify(payload, renewal=None) -> None:
@@ -244,6 +289,19 @@ def main(argv=None) -> int:
                 raise ValueError("Invalid port")
             return _serve(data_dir, args)
         if args.command == "renew":
+            if args.web:
+                report = _web_renewal(store, data_dir, product_types=args.product_type,
+                                      execute=args.execute,
+                                      plan_options={"days": args.days,
+                                                    "threshold_days": args.threshold_days,
+                                                    "blacklist": args.blacklist or (),
+                                                    "max_renewals": args.max_renewals})
+                if report is None:
+                    print("The rainyun website session is not available; sign in once with: login rainyun",
+                          file=sys.stderr)
+                    return 2
+                _print(report)
+                return 0 if report.get("errors") == 0 and not report.get("error") else 1
             from .rainyun_points import RainyunClient, RainyunError, api_key, plan_renewals
 
             key = api_key()
@@ -274,7 +332,7 @@ def main(argv=None) -> int:
         ok = all(result.state in {"success", "already", "ready", "skipped"} for result in results)
         renewal = None
         if args.renew:
-            renewal = _renewal_report(args, execute=args.execute)
+            renewal = _renewal_report(args, execute=args.execute, store=store, data_dir=data_dir)
             ok = ok and not renewal.get("error") and not renewal.get("errors")
             _print({"results": payload, "renewal": renewal})
         else:

@@ -350,6 +350,47 @@ _RAINYUN_LOGIN_FILL = r"""(p) => {
     return {filled: true};
 }"""
 _RAINYUN_SLIDER = "#tcaptcha_iframe_dy"
+#: Point spending is closed to API keys, so renewal rides the signed-in page:
+#: the fetch carries the page's cookies and POSTs replay the site's own CSRF
+#: handshake (GET /user/csrf, X-CSRF-Token header, one retry on code 10012).
+_RAINYUN_API = r"""async (p) => {
+    const call = async (method, path, body, token) => {
+        const headers = {Accept: 'application/json'};
+        if (body) headers['Content-Type'] = 'application/json';
+        if (token) headers['X-CSRF-Token'] = token;
+        const response = await fetch(p.base + path, {
+            method: method, credentials: 'include', headers: headers,
+            ...(body ? {body: JSON.stringify(body)} : {}),
+        });
+        let parsed = null;
+        try { parsed = await response.json(); } catch (error) {}
+        return {status: response.status,
+                code: parsed ? parsed.code : null,
+                message: parsed && typeof parsed.message === 'string'
+                    ? parsed.message.slice(0, 200) : null,
+                data: parsed ? parsed.data : null};
+    };
+    const csrf = async () => {
+        const fetched = await call('GET', '/user/csrf', null, null);
+        return fetched.code === 200 && typeof fetched.data === 'string'
+            && fetched.data.length > 8 ? fetched.data : fetched;
+    };
+    let token = null;
+    if (p.method === 'POST') {
+        const fetched = await csrf();
+        if (typeof fetched !== 'string') return fetched;
+        token = fetched;
+    }
+    let result = await call(p.method, p.path, p.payload, token);
+    if (p.method === 'POST' && result.code === 10012) {
+        const fresh = await csrf();
+        if (typeof fresh === 'string') result = await call(p.method, p.path, p.payload, fresh);
+    }
+    return result;
+}"""
+#: The API surface the page channel may call: a bounded path plus one bounded
+#: query. RainyunWebClient builds only these shapes.
+_RAINYUN_API_PATH = re.compile(r"/[A-Za-z0-9_./-]{1,100}(?:\?[A-Za-z0-9_=&.-]{1,80})?")
 _BROWSER_CHANNEL = "DAILY_CHECKIN_BROWSER_CHANNEL"
 _BROWSER_HEADLESS = "DAILY_CHECKIN_BROWSER_HEADLESS"
 _BROWSER_NO_SANDBOX = "DAILY_CHECKIN_BROWSER_NO_SANDBOX"
@@ -792,7 +833,7 @@ class BrowserTransport:
                 return None
         return Challenge(self.origin + path, sitekey, action or None, cdata or None)
 
-    # Rainyun reaches the page only through these four closed actions. Every
+    # Rainyun reaches the page only through these five closed actions. Every
     # selector they use is a module constant, and each admits a bounded number of
     # its own site's mutations for the duration of the action alone.
 
@@ -814,7 +855,9 @@ class BrowserTransport:
     def open_checkin_page(self) -> None:
         self._rainyun_page()
         try:
-            self.page.goto(self.origin + self.site.page_path, wait_until="domcontentloaded", timeout=30000)
+            # app.rainyun.com holds domcontentloaded open (observed 2026-12-15),
+            # so navigation stops at commit and the page actions settle instead.
+            self.page.goto(self.origin + self.site.page_path, wait_until="commit", timeout=30000)
         except Exception:
             raise CheckinError("failed", "The check-in page could not be opened") from None
         self._rainyun_page()
@@ -827,6 +870,35 @@ class BrowserTransport:
             if state["authenticated"] or self.page.is_closed() or time.monotonic() >= deadline:
                 return state
             self.page.wait_for_timeout(250)
+
+    def rainyun_api(self, method: str, path: str, payload: dict | None = None) -> dict:
+        """One api.v2.rainyun.com call from inside the signed-in page.
+
+        Point spending is closed to API keys, so the website session is the
+        only channel that can renew; POSTs replay the site's CSRF handshake.
+        """
+        from .rainyun import API_ORIGIN
+
+        self._rainyun_page()
+        if method not in ("GET", "POST") or not isinstance(path, str) \
+                or "//" in path or ".." in path \
+                or not _RAINYUN_API_PATH.fullmatch(path):
+            raise CheckinError("failed", "The Rainyun request was not recognized")
+        if payload is not None and (not isinstance(payload, dict) or len(payload) > 16
+                                    or not all(isinstance(key, str) and len(key) <= 40
+                                               for key in payload)):
+            raise CheckinError("failed", "The Rainyun request was not recognized")
+        try:
+            raw = self.page.evaluate(_RAINYUN_API, {"base": API_ORIGIN, "method": method,
+                                                    "path": path, "payload": payload})
+        except Exception:
+            raise CheckinError("failed", "The Rainyun API call did not complete") from None
+        if not isinstance(raw, dict) or type(raw.get("status")) is not int \
+                or not (raw.get("code") is None or type(raw.get("code")) is int) \
+                or not (raw.get("message") is None or isinstance(raw.get("message"), str)):
+            raise CheckinError("failed", "The Rainyun API response was not recognized")
+        return {"status": raw["status"], "code": raw.get("code"),
+                "message": raw.get("message"), "data": raw.get("data")}
 
     def click_checkin(self) -> dict:
         from .rainyun import BADGE_SIGNED_MARK, BADGE_UNSIGNED, BUTTON_SELECTOR
@@ -960,7 +1032,7 @@ class BrowserTransport:
         self._dom_grants = _RAINYUN_LOGIN_GRANTS
         try:
             try:
-                self.page.goto(self.origin + self.site.login_path, wait_until="domcontentloaded", timeout=30000)
+                self.page.goto(self.origin + self.site.login_path, wait_until="commit", timeout=30000)
             except Exception:
                 raise CheckinError("needs_verification", "The login page could not be opened") from None
             # The site renders the form from its own script after DOMContentLoaded.
@@ -1280,7 +1352,10 @@ class BrowserFactory:
                 instance._login_mode = login_mode
                 instance._human_interactive = login_mode and not headless
                 path = site.login_path if login_mode else site.page_path
-                page.goto(site.origin + path, wait_until="domcontentloaded", timeout=30000)
+                # The rainyun SPA keeps domcontentloaded from ever firing, so
+                # that family stops at commit; its page actions poll for state.
+                wait = "commit" if site.family == "rainyun" else "domcontentloaded"
+                page.goto(site.origin + path, wait_until=wait, timeout=30000)
                 if not login_mode:
                     instance._assert_origin()
             except CheckinError:

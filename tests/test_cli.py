@@ -1,7 +1,8 @@
 import json
+from contextlib import contextmanager
 
 from daily_checkin.cli import main
-from daily_checkin.models import RunResult
+from daily_checkin.models import CheckinError, RunResult
 
 
 def test_init_and_list_are_offline(tmp_path, capsys):
@@ -114,6 +115,107 @@ def test_run_renew_without_api_key_reports_error(tmp_path, capsys, monkeypatch):
     assert main(["--data-dir", str(tmp_path), "run", "--renew"]) != 0
     out = capsys.readouterr().out
     assert "DAILY_CHECKIN_RAINYUN_API_KEY" in out and '"results"' in out
+
+
+class WebTransport:
+    """A stand-in for the rainyun page session's closed API action."""
+
+    def rainyun_api(self, method, path, payload=None):
+        return {"status": 200, "code": 200, "message": None, "data": {"Points": 6500}}
+
+
+def _web_factory(monkeypatch, *, fail=False):
+    opened = []
+
+    class FakeFactory:
+        def __init__(self, data_dir):
+            pass
+
+        @contextmanager
+        def open(self, site):
+            opened.append(site.id)
+            if fail:
+                raise CheckinError("failed", "Dedicated browser could not be opened")
+            yield WebTransport()
+
+    monkeypatch.setattr("daily_checkin.browser.BrowserFactory", FakeFactory)
+    return opened
+
+
+def _fake_plan(monkeypatch):
+    seen = {}
+
+    def fake_plan(client, **options):
+        seen["client"] = client
+        seen.update(options)
+        return {"points": 6500, "points_after": 6500, "executed": 0, "errors": 0,
+                "product_types": list(options.get("product_types") or []), "renewals": []}
+
+    monkeypatch.setattr("daily_checkin.rainyun_points.plan_renewals", fake_plan)
+    return seen
+
+
+def test_run_renew_prefers_the_website_session(tmp_path, capsys, monkeypatch):
+    assert main(["--data-dir", str(tmp_path), "init"]) == 0
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    opened = _web_factory(monkeypatch)
+    seen = _fake_plan(monkeypatch)
+    assert main(["--data-dir", str(tmp_path), "run", "--renew"]) == 0
+    out = capsys.readouterr().out
+    assert '"channel": "web"' in out and opened == ["rainyun"]
+    assert type(seen["client"]).__name__ == "RainyunWebClient"
+    assert seen["execute"] is False
+
+
+def test_run_renew_falls_back_to_the_api_key_report_without_a_live_session(tmp_path, capsys, monkeypatch):
+    assert main(["--data-dir", str(tmp_path), "init"]) == 0
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    _web_factory(monkeypatch, fail=True)
+    seen = _fake_plan(monkeypatch)
+    monkeypatch.setattr("daily_checkin.rainyun_points.api_key", lambda: "key")
+    assert main(["--data-dir", str(tmp_path), "run", "--renew"]) == 0
+    out = capsys.readouterr().out
+    assert '"channel": "api"' in out
+    assert type(seen["client"]).__name__ == "RainyunClient"
+
+
+def test_run_renew_uses_the_api_key_when_the_rainyun_site_is_disabled(tmp_path, capsys, monkeypatch):
+    assert main(["--data-dir", str(tmp_path), "init"]) == 0
+    from daily_checkin.storage import Store
+
+    Store(tmp_path).update_site("rainyun", enabled=False)
+    _fake_runner(monkeypatch, [RunResult("test", "success")])
+    opened = _web_factory(monkeypatch)
+    _fake_plan(monkeypatch)
+    monkeypatch.setattr("daily_checkin.rainyun_points.api_key", lambda: "key")
+    assert main(["--data-dir", str(tmp_path), "run", "--renew"]) == 0
+    out = capsys.readouterr().out
+    assert opened == [] and '"channel": "api"' in out
+
+
+def test_renew_web_reports_through_the_signed_in_session(tmp_path, capsys, monkeypatch):
+    assert main(["--data-dir", str(tmp_path), "init"]) == 0
+    opened = _web_factory(monkeypatch)
+    seen = _fake_plan(monkeypatch)
+    assert main(["--data-dir", str(tmp_path), "renew", "--web", "--days", "7",
+                 "--threshold-days", "3"]) == 0
+    out = capsys.readouterr().out
+    assert '"channel": "web"' in out and opened == ["rainyun"]
+    assert type(seen["client"]).__name__ == "RainyunWebClient"
+    assert seen["days"] == 7 and seen["threshold_days"] == 3
+    assert seen["execute"] is False
+
+
+def test_renew_web_without_a_live_session_reports_and_stops(tmp_path, capsys, monkeypatch):
+    assert main(["--data-dir", str(tmp_path), "init"]) == 0
+    _web_factory(monkeypatch, fail=True)
+    assert main(["--data-dir", str(tmp_path), "renew", "--web"]) == 2
+    assert "sign in once" in capsys.readouterr().err
+
+
+def test_renew_web_without_a_rainyun_site_reports_and_stops(tmp_path, capsys):
+    assert main(["--data-dir", str(tmp_path), "renew", "--web"]) == 2
+    assert "sign in once" in capsys.readouterr().err
 
 
 def test_run_sends_digest_when_webhook_configured(tmp_path, capsys, monkeypatch):

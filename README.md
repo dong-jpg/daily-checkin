@@ -203,6 +203,14 @@ Altare 控制台的每日奖励页（`/billing/rewards/daily`）每个 **UTC 日
 命中 `--blacklist`、该天数没有积分价格、超过 `--max-renewals`。
 API Key 只从 `DAILY_CHECKIN_RAINYUN_API_KEY` 读取。
 
+雨云官方不向 API Key 开放续费接口（返回"该接口未对 API Key 开放"），所以真正能扣积分续费的通道是**网页会话**：
+工具在已登录的 app.rainyun.com 页面里用页面自己的 Cookie 调同一套接口，POST 自动带上站点自己的
+CSRF 令牌（GET `/user/csrf` → `X-CSRF-Token` 头，失败码 10012 时刷新重试一次）。
+
+- `run --renew` 自动优先走网页会话（rainyun 站点存在、启用且会话有效时），不可用时退回 API Key 只读报告；
+  报告里的 `channel` 字段标明实际走的通道（`web` / `api`）。
+- `renew --web` 显式要求网页通道（会打开专用浏览器）；会话不可用时直接报错退出，不静默降级。
+
 ## 4. 验证服务：默认不使用
 
 每站验证服务默认为 `none`。如确需 SolverQ / Pigeon，由你在本机环境变量中手动配置密钥，再在界面明确选择对应服务。

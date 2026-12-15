@@ -306,10 +306,24 @@ day boundary is UTC, verified.
 
 ## Point renewal
 
-`renew` is a separate CLI command that never opens a browser. `run --renew`
-appends the same report to a run — every product type unless
-`--renew-product-type`, and points are spent only when the run executes. `rainyun_points.RainyunClient` calls `https://api.v2.rainyun.com` with
-`x-api-key` taken from `DAILY_CHECKIN_RAINYUN_API_KEY`:
+`renew` is a separate CLI command that never opens a browser; `renew --web`
+opts into the signed-in website session instead. `run --renew` appends the
+same report to a run — every product type unless `--renew-product-type`, and
+points are spent only when the run executes. Two interchangeable channels
+reach `https://api.v2.rainyun.com`, both accepted by `plan_renewals`:
+
+- `rainyun_points.RainyunClient` sends `x-api-key` from
+  `DAILY_CHECKIN_RAINYUN_API_KEY`. The service refuses point spending for
+  API keys, so this channel reports but cannot execute.
+- `rainyun_web.RainyunWebClient` runs the same calls inside the signed-in
+  app.rainyun.com page (`BrowserTransport.rainyun_api`): the fetch carries
+  the page's cookies, and POSTs replay the site's CSRF handshake (GET
+  `/user/csrf`, `X-CSRF-Token` header, one retry on code 10012). This is the
+  only channel that can spend points. `run --renew` prefers it whenever the
+  rainyun site exists, is enabled and has a live session, and falls back to
+  the API key channel otherwise; the report names the channel it used.
+
+Both channels speak the same requests:
 
 - GET `/user/` -> `data.Points`, `data.ID`
 - GET `/product/id_list?product_type=T`
