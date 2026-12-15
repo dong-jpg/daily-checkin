@@ -293,7 +293,9 @@ _RAINYUN_STATE = r"""(p) => {
         if (!node) return null;
         return (node.textContent || '').trim().slice(0, 200);
     };
-    return {badge: text(p.badge), title: text(p.title), status: text(p.status)};
+    const app = document.querySelector(p.app);
+    return {badge: text(p.badge), title: text(p.title), status: text(p.status),
+            shell: !!(app && app.children.length)};
 }"""
 _RAINYUN_CLICK = r"""(p) => {
     const button = document.querySelector(p.button);
@@ -398,6 +400,10 @@ _CHANNEL_NAME = re.compile(r"[a-z]{3,16}")
 _TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
 _RAINYUN_STATE_TIMEOUT = 15.0
+#: The SPA boots only after its multi-megabyte chunk downloads; on a cold
+#: profile cache that crawl can take minutes (observed 2026-12-15), so the
+#: state read first waits for the shell and only then times out on the badge.
+_RAINYUN_BOOT_TIMEOUT = 240.0
 _RAINYUN_ACTION_TIMEOUT = 120.0
 _RAINYUN_SIGNED_TIMEOUT = 60.0
 _RAINYUN_CAP_MOUNT_TIMEOUT = 15.0
@@ -843,14 +849,18 @@ class BrowserTransport:
         self._assert_origin()
 
     def _rainyun_snapshot(self) -> dict:
-        from .rainyun import BADGE_SELECTOR, STATUS_SELECTOR, TITLE_SELECTOR, state_from_page
+        from .rainyun import (APP_SELECTOR, BADGE_SELECTOR, STATUS_SELECTOR, TITLE_SELECTOR,
+                              state_from_page)
 
         try:
             raw = self.page.evaluate(_RAINYUN_STATE, {
-                "badge": BADGE_SELECTOR, "title": TITLE_SELECTOR, "status": STATUS_SELECTOR})
+                "app": APP_SELECTOR, "badge": BADGE_SELECTOR,
+                "title": TITLE_SELECTOR, "status": STATUS_SELECTOR})
         except Exception:
             raise CheckinError("failed", "The site state could not be read") from None
-        return state_from_page(raw)
+        state = state_from_page(raw)
+        state["shell"] = isinstance(raw, dict) and raw.get("shell") is True
+        return state
 
     def open_checkin_page(self) -> None:
         self._rainyun_page()
@@ -864,10 +874,19 @@ class BrowserTransport:
 
     def read_site_state(self) -> dict:
         self._rainyun_page()
-        deadline = time.monotonic() + _RAINYUN_STATE_TIMEOUT
+        boot_deadline = time.monotonic() + _RAINYUN_BOOT_TIMEOUT
+        settled_deadline = None
         while True:
             state = self._rainyun_snapshot()
-            if state["authenticated"] or self.page.is_closed() or time.monotonic() >= deadline:
+            if state["authenticated"] or self.page.is_closed():
+                return state
+            # The shell marks the SPA as booted; only then can a missing badge
+            # mean "signed out" rather than "still downloading chunks".
+            if state["shell"] and settled_deadline is None:
+                settled_deadline = time.monotonic() + _RAINYUN_STATE_TIMEOUT
+            moment = time.monotonic()
+            if moment >= boot_deadline or (settled_deadline is not None
+                                           and moment >= settled_deadline):
                 return state
             self.page.wait_for_timeout(250)
 

@@ -1798,3 +1798,46 @@ def test_factory_allows_service_workers_only_for_the_rainyun_shell(tmp_path, mon
     # Interception stalls the SPA's service worker registration, so the
     # rainyun session installs no context route guard.
     assert runtime.contexts[0].routes == []
+
+
+class ShellPage(FakePage):
+    """A page whose snapshots replay a sequence, repeating the last one."""
+
+    def __init__(self, responses, **kwargs):
+        super().__init__(**kwargs)
+        self.responses = list(responses)
+        self.last = None
+
+    def evaluate(self, source, payload=None):
+        self.evaluations.append((source, payload))
+        if self.error:
+            raise self.error
+        if self.responses:
+            self.last = self.responses.pop(0)
+        return self.last
+
+
+def test_read_state_waits_for_the_shell_before_trusting_the_badge():
+    page = ShellPage([
+        {"badge": None, "title": None, "status": None, "shell": False},
+        {"badge": None, "title": None, "status": None, "shell": True},
+        {"badge": "已完成", "title": None, "status": None, "shell": True},
+    ], url=RAINYUN_PAGE)
+    state = rainyun_transport(page).read_site_state()
+    assert state["authenticated"] is True and state["signed"] is True
+
+
+def test_read_state_returns_after_the_shell_settles_without_a_badge(monkeypatch):
+    monkeypatch.setattr(browser_module(), "_RAINYUN_STATE_TIMEOUT", 0.05)
+    page = ShellPage([{"badge": None, "title": None, "status": None, "shell": True}],
+                    url=RAINYUN_PAGE)
+    state = rainyun_transport(page).read_site_state()
+    assert state["authenticated"] is False
+
+
+def test_read_state_gives_up_when_the_shell_never_boots(monkeypatch):
+    monkeypatch.setattr(browser_module(), "_RAINYUN_BOOT_TIMEOUT", 0.05)
+    page = ShellPage([{"badge": None, "title": None, "status": None, "shell": False}],
+                    url=RAINYUN_PAGE)
+    state = rainyun_transport(page).read_site_state()
+    assert state["authenticated"] is False

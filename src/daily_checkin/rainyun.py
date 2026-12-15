@@ -14,6 +14,8 @@ from .models import CheckinError, Identity, Observation, SiteConfig
 # scripts take them as arguments, so a retuned selector has exactly one home.
 BUTTON_SELECTOR = "button.daily-check-in-task"
 BADGE_SELECTOR = "button.daily-check-in-task .badge"
+#: The SPA shell mounts into #app; until it has children the app has not booted.
+APP_SELECTOR = "#app"
 BADGE_UNSIGNED = "去签到"
 BADGE_SIGNED_MARK = "已完成"
 TITLE_SELECTOR = ".daily-check-in__title"
