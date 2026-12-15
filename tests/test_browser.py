@@ -1759,3 +1759,39 @@ def test_rainyun_api_rejects_unrecognized_page_responses(result):
         rainyun_transport(page).rainyun_api("GET", "/user/")
     assert caught.value.state == "failed"
     assert "not recognized" in caught.value.message
+
+
+def test_rainyun_api_arms_the_request_guard_for_the_call_and_restores_it():
+    page = FakePage(url=RAINYUN_PAGE)
+    page.result = {"status": 200, "code": 200, "message": None, "data": "88"}
+    instance = rainyun_transport(page)
+    seen = {}
+    original = page.evaluate
+
+    def spy(source, payload=None):
+        seen["armed"] = instance._rainyun_action
+        return original(source, payload)
+
+    page.evaluate = spy
+    assert instance.rainyun_api("POST", "/product/point_renew",
+                                {"duration_day": 7, "product_id": 81359,
+                                 "product_type": "rgs"})["data"] == "88"
+    assert seen["armed"] is True
+    assert instance._rainyun_action is False
+
+
+def test_rainyun_api_restores_the_guard_flag_after_a_failed_call():
+    page = FakePage(url=RAINYUN_PAGE)
+    page.error = RuntimeError("boom")
+    instance = rainyun_transport(page)
+    with pytest.raises(CheckinError):
+        instance.rainyun_api("POST", "/product/point_renew", {"duration_day": 7})
+    assert instance._rainyun_action is False
+
+
+def test_factory_allows_service_workers_only_for_the_rainyun_shell(tmp_path, monkeypatch):
+    runtime = install_runtime(monkeypatch)
+    with browser_module().BrowserFactory(tmp_path).open(RAINYUN_SITE):
+        pass
+    assert len(runtime.launches) == 1
+    assert runtime.launches[0][1]["service_workers"] == "allow"

@@ -888,11 +888,17 @@ class BrowserTransport:
                                     or not all(isinstance(key, str) and len(key) <= 40
                                                for key in payload)):
             raise CheckinError("failed", "The Rainyun request was not recognized")
+        # The request guard refuses POSTs outside a login or a page action, so
+        # this closed action arms the same rainyun action flag for its call.
+        previous_action = self._rainyun_action
+        self._rainyun_action = True
         try:
             raw = self.page.evaluate(_RAINYUN_API, {"base": API_ORIGIN, "method": method,
                                                     "path": path, "payload": payload})
         except Exception:
             raise CheckinError("failed", "The Rainyun API call did not complete") from None
+        finally:
+            self._rainyun_action = previous_action
         if not isinstance(raw, dict) or type(raw.get("status")) is not int \
                 or not (raw.get("code") is None or type(raw.get("code")) is int) \
                 or not (raw.get("message") is None or isinstance(raw.get("message"), str)):
@@ -1334,9 +1340,12 @@ class BrowserFactory:
                 profile.mkdir(parents=True, exist_ok=True, mode=0o700)
                 runtime = sync_playwright().start()
                 channel = browser_channel()
+                # The rainyun SPA renders its shell only through its own service
+                # worker (observed 2026-12-15); every other family stays blocked.
+                workers = "allow" if site.family == "rainyun" else "block"
                 context = runtime.chromium.launch_persistent_context(
                     str(profile), headless=headless, chromium_sandbox=browser_sandbox(),
-                    service_workers="block", accept_downloads=False,
+                    service_workers=workers, accept_downloads=False,
                     args=["--disable-background-networking", "--no-first-run", "--disable-session-crashed-bubble"],
                     **({"channel": channel} if channel else {}),
                 )
