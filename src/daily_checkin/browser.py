@@ -1430,6 +1430,17 @@ class BrowserFactory:
             yield instance
 
     @contextmanager
+    def api_session(self, site: SiteConfig):
+        """A Playwright page session even when the site's channel is ChromeDriver.
+
+        The renewal channel rides page-context fetches, which only the
+        Playwright transport exposes; the earn-page click may still run on
+        the ChromeDriver channel for the same site.
+        """
+        with self._session(site, headless=self.headless, login_mode=False) as instance:
+            yield instance
+
+    @contextmanager
     def _cap_session(self, site: SiteConfig):
         """The earn page through ChromeDriver, on the profile the other channel uses.
 

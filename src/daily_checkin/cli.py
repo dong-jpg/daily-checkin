@@ -219,7 +219,11 @@ def _web_renewal(store, data_dir, *, product_types, execute: bool, plan_options=
 
     try:
         with ProcessLock(Path(store.data_dir) / "execution.lock"):
-            with BrowserFactory(data_dir).open(site) as transport:
+            # The Playwright session carries the page-context API channel even
+            # when the site's check-in itself runs on the ChromeDriver channel.
+            with BrowserFactory(data_dir).api_session(site) as transport:
+                if not hasattr(transport, "rainyun_api"):
+                    return None
                 client = RainyunWebClient(transport)
                 # A dead session must not look like an empty renewal report.
                 client.points()

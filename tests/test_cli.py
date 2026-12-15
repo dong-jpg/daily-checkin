@@ -132,7 +132,7 @@ def _web_factory(monkeypatch, *, fail=False):
             pass
 
         @contextmanager
-        def open(self, site):
+        def api_session(self, site):
             opened.append(site.id)
             if fail:
                 raise CheckinError("failed", "Dedicated browser could not be opened")

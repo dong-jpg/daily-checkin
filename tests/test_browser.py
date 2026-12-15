@@ -1841,3 +1841,16 @@ def test_read_state_gives_up_when_the_shell_never_boots(monkeypatch):
                     url=RAINYUN_PAGE)
     state = rainyun_transport(page).read_site_state()
     assert state["authenticated"] is False
+
+
+def test_api_session_stays_on_playwright_when_the_chromedriver_channel_is_selected(tmp_path, monkeypatch):
+    import daily_checkin.rainyun_cap as rainyun_cap
+
+    runtime = install_runtime(monkeypatch)
+    monkeypatch.setattr(rainyun_cap, "selected", lambda: True)
+    with browser_module().BrowserFactory(tmp_path).api_session(RAINYUN_SITE):
+        pass
+    # The renewal channel needs page-context fetches, so its session is the
+    # Playwright transport even while the check-in click runs on ChromeDriver.
+    assert len(runtime.launches) == 1
+    assert runtime.launches[0][1]["service_workers"] == "allow"
