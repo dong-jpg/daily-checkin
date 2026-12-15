@@ -92,8 +92,8 @@ def test_script_does_not_inject_metadata_or_store_credentials():
 def test_css_is_local_responsive_and_respects_reduced_motion():
     source = asset("src/daily_checkin/static/styles.css")
     assert not re.search(r"@import|https?://|url\s*\(", source, re.I)
-    assert "--paper:" in source and "--teal:" in source
-    assert "Georgia" in source and "serif" in source
+    assert "--surface:" in source and "--primary:" in source
+    assert "prefers-color-scheme" in source, "Light and dark themes must both exist"
     assert "@media" in source and "prefers-reduced-motion" in source
     assert ":focus-visible" in source
 

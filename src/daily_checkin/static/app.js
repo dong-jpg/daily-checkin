@@ -3,60 +3,59 @@
 (() => {
   const get = (id) => document.getElementById(id);
   const ui = {
-    list: get("site-list"), search: get("search"), filter: get("status-filter"),
+    viewDashboard: get("view-dashboard"), viewManage: get("view-manage"),
+    dashboardView: get("dashboard-view"), manageView: get("manage-view"),
+    connection: get("connection-status"), connectionText: get("connection-text"),
     refresh: get("refresh"), checkAll: get("check-all"), executeAll: get("execute-all"),
-    notice: get("notice"), job: get("job-status"), connection: get("connection-status"),
-    count: get("site-count"), done: get("done-count"), attention: get("attention-count"),
-    ready: get("ready-count"), uncertain: get("uncertain-count"), disabledCount: get("disabled-count"),
-    visible: get("visible-count"), updated: get("last-updated"), solver: get("solver-status"),
+    jobBanner: get("job-banner"), job: get("job-status"),
+    search: get("search"), filter: get("status-filter"), updated: get("last-updated"),
+    visible: get("visible-count"), list: get("site-list"),
+    notice: get("notice"),
     empty: get("empty-state"), emptyTitle: get("empty-title"), emptyText: get("empty-description"),
+    manageSearch: get("manage-search"), manageRefresh: get("manage-refresh"),
+    manageVisible: get("manage-visible-count"), manageList: get("manage-list"),
+    manageEmpty: get("manage-empty-state"), solver: get("solver-status"),
     dialog: get("action-dialog"), dialogTitle: get("dialog-title"),
     dialogDescription: get("dialog-description"), targets: get("dialog-targets"),
     safety: get("dialog-safety"), confirm: get("confirm-action"), cancel: get("cancel-action"),
-    viewDashboard: get("view-dashboard"), viewManage: get("view-manage"),
-    dashboardView: get("dashboard-view"), manageView: get("manage-view"),
-    manageList: get("manage-list"), manageSearch: get("manage-search"),
-    manageRefresh: get("manage-refresh"), manageVisible: get("manage-visible-count"),
-    manageEmpty: get("manage-empty-state"),
   };
   const state = {
     csrfToken: null, sites: [], solver: {}, job: {running: false},
     ready: false, loading: false, sending: false, confirmation: null,
     timer: null, pollCount: 0, pollPaused: false, lastInteraction: Date.now(),
-    collapsed: new Set(), view: "dashboard",
+    collapsed: new Set(), view: "dashboard", expanded: new Set(),
   };
   const POLL_DELAY = 2500;
   const MAX_JOB_POLLS = 120;
   const IDLE_AFTER = 60000;
+
   const STATUS = {
-    ready: ["待签到", "neutral"], due: ["待签到", "neutral"],
-    success: ["已签到", "success"], already: ["已确认签到", "success"],
-    needs_login: ["待登录", "attention"], needs_verification: ["待人工验证", "attention"],
-    identity_mismatch: ["账户不匹配", "attention"], rate_limited: ["暂受限制", "attention"],
-    unsupported: ["暂不支持", "attention"], failed: ["请求未完成", "error"],
-    skipped: ["已跳过", "neutral"], pending: ["结果确认中", "uncertain"],
-    uncertain: ["待核对", "uncertain"], unknown: ["结果未知 · 待核对", "uncertain"],
+    ready: ["可签到", "primary"], due: ["可签到", "primary"],
+    success: ["已签到", "success"], already: ["已签到", "success"],
+    needs_login: ["待登录", "attention"], needs_verification: ["需人工验证", "attention"],
+    identity_mismatch: ["账户不匹配", "attention"], rate_limited: ["稍后重试", "attention"],
+    unsupported: ["站点不支持", "neutral"], failed: ["失败", "error"],
+    skipped: ["已跳过", "neutral"], pending: ["确认中", "uncertain"],
+    uncertain: ["待核对", "uncertain"], unknown: ["待核对", "uncertain"],
   };
   const NEEDS_HUMAN = new Set(["needs_login", "needs_verification", "identity_mismatch", "unsupported"]);
-
-  // Group order matters: the most actionable groups come first.
   const GROUPS = [
-    {key: "attention", title: "待人工处理", hint: "需要登录、验证或核对账户"},
-    {key: "uncertain", title: "待核对", hint: "结果未知，先查询回执"},
-    {key: "ready", title: "可发起签到", hint: "已绑定且今日未确认"},
-    {key: "confirmed", title: "今日已确认", hint: "按各站配置时区"},
-    {key: "other", title: "其他站点", hint: "未查询或已跳过"},
-    {key: "disabled", title: "已停用", hint: "不参与批量签到与计划任务"},
+    {key: "attention", title: "需要你处理", hint: "登录 / 验证 / 账户核对"},
+    {key: "ready", title: "可以签到", hint: "已绑定且今日未确认"},
+    {key: "uncertain", title: "待核对", hint: "结果未知，先查回执"},
+    {key: "confirmed", title: "今日已签", hint: "按各站时区"},
+    {key: "other", title: "其他", hint: "未查询或已跳过"},
+    {key: "disabled", title: "已停用", hint: "不参与批量与计划任务"},
   ];
 
   class DisplayError extends Error {}
 
-  function node(tag, className, text) {
+  const node = (tag, className, text) => {
     const element = document.createElement(tag);
     if (className) element.className = className;
     if (text !== undefined) element.textContent = text;
     return element;
-  }
+  };
 
   function showNotice(message, kind = "error") {
     ui.notice.textContent = message;
@@ -67,7 +66,7 @@
   async function api(path, {method = "GET", body} = {}) {
     const headers = {Accept: "application/json"};
     if (method !== "GET") {
-      if (!state.csrfToken) throw new DisplayError("本机会话尚未就绪，请先刷新列表。");
+      if (!state.csrfToken) throw new DisplayError("会话尚未就绪，请刷新页面。");
       headers["Content-Type"] = "application/json";
       headers["X-Checkin-Token"] = state.csrfToken;
     }
@@ -82,16 +81,16 @@
       try {
         result = await response.json();
       } catch {
-        throw new DisplayError("本机服务返回了无法读取的结果，请刷新查询。");
+        throw new DisplayError("服务返回了无法读取的结果，请刷新查询。");
       }
       if (!response.ok) {
         throw new DisplayError(typeof result?.detail === "string"
-          ? result.detail : `请求未完成（HTTP ${response.status}），请刷新查询。`);
+          ? result.detail : "请求未完成（HTTP " + response.status + "），请刷新查询。");
       }
       return result;
     } catch (error) {
       if (error instanceof DisplayError) throw error;
-      throw new DisplayError("无法连接本机服务或请求超时。已发出的操作可能仍在进行，请刷新查询，不要重复签到。");
+      throw new DisplayError("无法连接服务或请求超时。已发出的操作可能仍在进行，请刷新查询，不要重复签到。");
     } finally {
       clearTimeout(timeout);
     }
@@ -108,7 +107,7 @@
         timeZone: site.timezone, year: "numeric", month: "2-digit", day: "2-digit",
       }).formatToParts(new Date());
       const part = (type) => parts.find((entry) => entry.type === type).value;
-      return `${part("year")}-${part("month")}-${part("day")}`;
+      return part("year") + "-" + part("month") + "-" + part("day");
     } catch {
       return null;
     }
@@ -142,17 +141,17 @@
 
   function statusFor(site) {
     if (isUnresolved(site)) return Object.hasOwn(STATUS, site.last_result.state)
-      ? STATUS[site.last_result.state] : ["结果未知 · 待核对", "uncertain"];
+      ? STATUS[site.last_result.state] : ["待核对", "uncertain"];
     if (!site.bound) return STATUS.needs_login;
     const raw = site.last_result?.state;
     if (!raw) return ["未查询", "neutral"];
-    if (["success", "already"].includes(raw) && !isConfirmed(site)) return ["上次已确认", "neutral"];
-    return STATUS[raw] || ["结果未知 · 待核对", "uncertain"];
+    if (["success", "already"].includes(raw) && !isConfirmed(site)) return ["上次已签", "neutral"];
+    return STATUS[raw] || ["待核对", "uncertain"];
   }
 
   function matches(site) {
     const query = ui.search.value.trim().toLocaleLowerCase();
-    if (query && !`${site.name} ${site.origin}`.toLocaleLowerCase().includes(query)) return false;
+    if (query && !(site.name + " " + site.origin).toLocaleLowerCase().includes(query)) return false;
     switch (ui.filter.value) {
       case "confirmed": return isConfirmed(site);
       case "ready": return canExecute(site);
@@ -173,40 +172,49 @@
     return "other";
   }
 
-  function groupMatches(site, key) {
-    switch (key) {
-      case "attention": return !site.bound || NEEDS_HUMAN.has(site.last_result?.state);
-      case "uncertain": return isUnresolved(site);
-      case "ready": return canExecute(site);
-      case "confirmed": return isConfirmed(site);
-      case "disabled": return !site.enabled;
-      default: return true;
-    }
-  }
-
   function busy() {
     return state.sending || state.loading || state.job.running;
   }
 
   function button(site, action, text, className, handler, disabled = false) {
-    const control = node("button", `button ${className}`, text);
+    const control = node("button", "btn " + className, text);
     control.type = "button";
-    control.id = site ? `${site.id}-${action}` : `${action}-group`;
     control.dataset.action = action;
+    if (site) control.id = site.id + "-" + action;
     control.disabled = !state.ready || busy() || disabled;
-    control.setAttribute("aria-label", site ? `${site.name}：${text}` : text);
+    if (site) control.setAttribute("aria-label", site.name + "：" + text);
     control.addEventListener("click", handler);
     return control;
   }
 
-  function preference(site, key, labelText, choices) {
-    const field = node("div", "preference-field");
-    const label = node("label", "preference-label", labelText);
+  function enabledSwitch(site, idSuffix, onChange) {
+    const label = node("label", "switch");
+    const input = node("input");
+    input.type = "checkbox";
+    input.id = site.id + "-" + idSuffix;
+    input.dataset.action = "enabled";
+    input.checked = Boolean(site.enabled);
+    input.disabled = !state.ready || busy();
+    input.setAttribute("aria-label", site.name + "：启用（参与批量与计划任务）");
+    input.addEventListener("change", () => onChange(input.checked));
+    label.append(input, node("span", "track"));
+    return label;
+  }
+
+  const PREFS = {
+    login_method: ["登录方式", [["manual", "手动登录"], ["linuxdo", "LinuxDO"], ["github", "GitHub"], ["rainyun-auto", "雨云密码"]]],
+    login_surface: ["登录浏览器", [["dedicated", "专用浏览器"], ["daily", "日常浏览器 · 助手"]]],
+    solver: ["验证服务", [["none", "不使用"], ["solverq", "SolverQ"], ["pigeon", "Pigeon"]]],
+  };
+
+  function prefRow(site, key, labelText, choices) {
+    const row = node("div", "pref-row");
+    const label = node("label", "", labelText);
     const select = node("select");
-    select.id = `${site.id}-${key}`;
+    select.id = site.id + "-" + key;
     label.htmlFor = select.id;
     select.dataset.action = key;
-    select.setAttribute("aria-label", `${site.name}：${labelText}`);
+    select.setAttribute("aria-label", site.name + "：" + labelText);
     for (const [value, text] of choices) {
       const option = node("option", "", text);
       option.value = value;
@@ -215,106 +223,87 @@
     select.value = site[key];
     select.disabled = !state.ready || busy();
     select.addEventListener("change", () => patchSite(site, {[key]: select.value}));
-    field.append(label, select);
-    return field;
+    row.append(label, select);
+    return row;
   }
 
-  function renderSite(site, index) {
-    const row = node("article", "site-row");
-    row.dataset.siteId = site.id;
-    const identity = node("div", "site-identity");
-    const heading = node("div", "site-heading");
-    const number = node("span", "site-number", String(index + 1).padStart(2, "0"));
-    number.setAttribute("aria-hidden", "true");
-    const details = node("div");
-    const title = node("h3", "site-name", site.name);
-    title.id = `${site.id}-name`;
-    row.setAttribute("aria-labelledby", title.id);
-    details.append(title, node("span", "site-origin", site.origin));
-    details.append(node("p", "site-provenance", `${site.source === "builtin" ? "内置适配" : "导入站点"} · 未真实验收`));
-    const zone = node("p", "site-timezone", `${site.timezone_verified ? "配置时区" : "时区未确认"} · ${site.timezone || "未配置"}`);
-    zone.dataset.verified = String(Boolean(site.timezone_verified));
-    details.append(zone);
-    heading.append(number, details);
-    identity.append(heading);
-
-    const result = node("div", "site-result");
-    const receipt = node("div");
-    receipt.dataset.resultSource = "receipt";
-    if (site.last_result) receipt.append(node("p", "result-day", "本地回执"));
-    const line = node("div", "status-line");
+  function renderSite(site) {
+    const card = node("article", "site-card");
+    card.dataset.siteId = site.id;
+    card.dataset.group = groupOf(site);
     const [label, tone] = statusFor(site);
-    const status = node("span", "state-tag", label);
-    status.dataset.tone = tone;
-    line.append(status);
-    if (!site.enabled) line.append(node("span", "disabled-tag", "已停用"));
-    receipt.append(line);
-    const message = isUnresolved(site)
-      ? "先查询回执核对，不会再次提交。"
-      : (!site.bound ? "请在专用浏览器登录，核验并绑定本站账户。" : "");
-    if (message) receipt.append(node("p", "result-message", message));
-    if (site.last_result?.message) receipt.append(node("p", "result-message", site.last_result.message));
-    if (site.last_result?.day) receipt.append(node("p", "result-day", `记录日期：${site.last_result.day}`));
+    card.dataset.tone = tone;
+
+    const head = node("div", "card-head");
+    const main = node("div", "card-head-main");
+    const title = node("h3", "card-title", site.name);
+    title.id = site.id + "-name";
+    card.setAttribute("aria-labelledby", title.id);
+    main.append(title, node("span", "card-origin", site.origin));
+    head.append(main, enabledSwitch(site, "enabled", (value) => patchSite(site, {enabled: value})));
+
+    const chips = node("div", "chips");
+    const chip = node("span", "chip", label);
+    chip.dataset.tone = tone;
+    chips.append(chip);
+    if (!site.enabled) chips.append(node("span", "chip", "已停用"));
+    if (!site.timezone_verified) chips.append(node("span", "chip", "时区未确认"));
+    if (site.last_result?.day) chips.append(node("span", "card-day", "记录 " + site.last_result.day));
+
+    const body = node("div", "card-body");
+    body.append(chips, node("p", "card-message", site.last_result?.message
+      || (!site.bound ? "先登录一次，核验并绑定账户。"
+        : NEEDS_HUMAN.has(site.last_result?.state) ? "需要人工登录或验证。"
+        : isUnresolved(site) ? "结果未知，先查询回执核对。"
+        : "点击「查询」获取最新状态。")));
     const reward = site.last_result?.reward;
     if (typeof reward === "number" && Number.isFinite(reward)) {
-      receipt.append(node("p", "result-reward", `记录奖励：${reward} ${site.last_result.reward_unit || "quota"}（原始单位）`));
+      body.append(node("p", "card-reward", "+" + reward + " " + (site.last_result.reward_unit || "quota")));
     }
-    result.append(receipt);
     const recent = currentRunResult(site);
     if (recent) {
-      const transient = node("div");
+      const [runLabel] = Object.hasOwn(STATUS, recent.state) ? STATUS[recent.state] : STATUS.unknown;
+      const transient = node("p", "card-recent", "本次：" + runLabel + (recent.message ? " · " + recent.message : ""));
       transient.dataset.resultSource = "job";
-      transient.setAttribute("aria-label", "最近任务结果");
-      transient.append(node("p", "result-day", "最近任务结果 · 临时，不替代本地回执"));
-      const [runLabel, runTone] = Object.hasOwn(STATUS, recent.state) ? STATUS[recent.state] : STATUS.unknown;
-      const runStatus = node("span", "state-tag", runLabel);
-      runStatus.dataset.tone = runTone;
-      transient.append(runStatus);
-      if (recent.message) transient.append(node("p", "result-message", recent.message));
-      if (recent.state === "skipped") {
-        transient.append(node("p", "result-message", "本次已跳过，暂不提供再次签到。可先查状态核对；限制是否解除由后台判断。"));
-      }
-      result.append(transient);
+      body.append(transient);
     }
 
-    const controls = node("div", "site-controls");
-    const preferences = node("div", "site-preferences");
-    const enabledLabel = node("label", "enabled-field");
-    const enabled = node("input");
-    enabled.type = "checkbox";
-    enabled.id = `${site.id}-enabled`;
-    enabled.dataset.action = "enabled";
-    enabled.checked = Boolean(site.enabled);
-    enabled.disabled = !state.ready || busy();
-    enabled.setAttribute("aria-label", `${site.name}：启用，参与批量及已安装的计划任务`);
-    enabled.addEventListener("change", () => patchSite(site, {enabled: enabled.checked}));
-    enabledLabel.append(enabled, node("span", "", "启用"));
-    preferences.append(enabledLabel,
-      preference(site, "login_method", "登录方式", [["manual", "手动登录"], ["linuxdo", "LinuxDO"], ["github", "GitHub"], ["rainyun-auto", "雨云密码登录"]]),
-      preference(site, "login_surface", "登录浏览器", [["dedicated", "专用浏览器"], ["daily", "日常浏览器 · 助手"]]),
-      preference(site, "solver", "验证服务", [["none", "不使用"], ["solverq", "SolverQ"], ["pigeon", "Pigeon"]]));
-    const actions = node("div", "site-actions");
+    const actions = node("div", "card-actions");
     actions.append(
-      button(site, "login", "登录 / 处理", "button-text", () => askLogin(site)),
-      button(site, "status", "查状态", "button-quiet", () => runSites([site.id], false), !site.enabled),
-      button(site, "execute", isUnresolved(site) ? "待核对" : "签到", "button-primary", () => askExecute([site.id]), !canExecute(site)));
-    controls.append(preferences, actions);
-    row.append(identity, result, controls);
-    return row;
+      button(site, "login", "登录 / 处理", "warn sm", () => askLogin(site)),
+      button(site, "status", "查询", "ghost sm", () => runSites([site.id], false), !site.enabled),
+      button(site, "execute", isUnresolved(site) ? "待核对" : "签到", "primary", () => askExecute([site.id]), !canExecute(site)),
+    );
+    const settings = button(site, "settings", "设置", "ghost sm", () => {
+      const open = !panel.hidden;
+      panel.hidden = open;
+      settings.setAttribute("aria-expanded", String(!open));
+      if (!open) state.expanded.add(site.id); else state.expanded.delete(site.id);
+    });
+    settings.setAttribute("aria-expanded", String(state.expanded.has(site.id)));
+
+    const panel = node("div", "card-settings");
+    panel.hidden = !state.expanded.has(site.id);
+    for (const [key, [labelText, choices]] of Object.entries(PREFS)) {
+      panel.append(prefRow(site, key, labelText, choices));
+    }
+
+    card.append(head, body, actions, settings, panel);
+    return card;
   }
 
   function renderGroup(group, sites) {
     if (!sites.length) return null;
-    const collapsed = state.collapsed.has(group.key);
     const section = node("section", "site-group");
     section.dataset.group = group.key;
-    const header = node("div", "group-header");
+    const collapsed = state.collapsed.has(group.key);
+    const head = node("div", "group-head");
     const toggle = node("button", "group-toggle");
     toggle.type = "button";
     toggle.dataset.action = "collapse";
     toggle.setAttribute("aria-expanded", String(!collapsed));
     toggle.append(node("span", "group-caret", collapsed ? "▸" : "▾"),
-      node("span", "group-title", group.title),
+      node("span", "", group.title),
       node("span", "group-count", String(sites.length)),
       node("span", "group-hint", group.hint));
     toggle.addEventListener("click", () => {
@@ -322,69 +311,72 @@
       else state.collapsed.add(group.key);
       render();
     });
-    header.append(toggle);
-    if (group.key !== "disabled") {
-      const batchEnable = button(null, "batch-enable", "全部启用", "button-text", () => setGroupEnabled(sites, true));
-      const batchDisable = button(null, "batch-disable", "全部停用", "button-text", () => setGroupEnabled(sites, false));
-      batchEnable.setAttribute("aria-label", `${group.title}：全部启用`);
-      batchDisable.setAttribute("aria-label", `${group.title}：全部停用`);
-      header.append(batchEnable, batchDisable);
+    head.append(toggle);
+    const batch = node("div", "group-batch");
+    if (group.key === "disabled") {
+      const enable = button(null, "batch-enable", "全部启用", "ghost sm", () => setGroupEnabled(sites, true));
+      enable.id = "batch-enable-" + group.key;
+      batch.append(enable);
     } else {
-      header.append(button(null, "batch-enable", "全部启用", "button-text", () => setGroupEnabled(sites, true)));
+      const enable = button(null, "batch-enable", "全部启用", "ghost sm", () => setGroupEnabled(sites, true));
+      const disable = button(null, "batch-disable", "全部停用", "ghost sm", () => setGroupEnabled(sites, false));
+      enable.id = "batch-enable-" + group.key;
+      disable.id = "batch-disable-" + group.key;
+      batch.append(enable, disable);
     }
-    section.append(header);
-    if (!collapsed) section.append(...sites.map((site) => renderSite(site, state.sites.indexOf(site))));
+    head.append(batch);
+    section.append(head);
+    if (!collapsed) {
+      const grid = node("div", "card-grid");
+      grid.append(...sites.map(renderSite));
+      section.append(grid);
+    }
     return section;
   }
 
-  function renderManageRow(site) {
-    const row = node("article", "manage-row");
-    row.dataset.siteId = site.id;
-    const identity = node("div", "manage-identity");
-    const title = node("h3", "site-name", site.name);
-    title.id = `${site.id}-manage-name`;
-    row.setAttribute("aria-labelledby", title.id);
-    identity.append(title, node("span", "site-origin", site.origin),
-      node("span", "manage-source", site.source === "builtin" ? "内置适配" : "导入站点"));
+  function renderManageCard(site) {
+    const card = node("article", "manage-card");
+    card.dataset.siteId = site.id;
+    const head = node("div", "card-head");
+    const main = node("div", "card-head-main");
+    const title = node("h3", "card-title", site.name);
+    title.id = site.id + "-manage-name";
+    card.setAttribute("aria-labelledby", title.id);
+    main.append(title, node("span", "card-origin", site.origin));
+    head.append(main, enabledSwitch(site, "manage-enabled", (value) => patchSite(site, {enabled: value})));
+
     const meta = node("div", "manage-meta");
-    meta.append(node("span", `state-tag`, site.bound ? "已绑定" : "未绑定"));
-    meta.children[0].dataset.tone = site.bound ? "success" : "attention";
-    if (!site.enabled) meta.append(node("span", "disabled-tag", "已停用"));
-    const controls = node("div", "manage-controls");
-    const enabledLabel = node("label", "enabled-field");
-    const enabled = node("input");
-    enabled.type = "checkbox";
-    enabled.id = `${site.id}-manage-enabled`;
-    enabled.dataset.action = "enabled";
-    enabled.checked = Boolean(site.enabled);
-    enabled.disabled = !state.ready || busy();
-    enabled.setAttribute("aria-label", `${site.name}：启用，参与批量及已安装的计划任务`);
-    enabled.addEventListener("change", () => patchSite(site, {enabled: enabled.checked}));
-    enabledLabel.append(enabled, node("span", "", "启用"));
-    const remove = button(site, "delete", "删除", "button-danger", () => askDelete(site));
-    controls.append(enabledLabel, remove);
-    row.append(identity, meta, controls);
-    return row;
+    const boundChip = node("span", "chip", site.bound ? "已绑定" : "未绑定");
+    boundChip.dataset.tone = site.bound ? "success" : "attention";
+    meta.append(boundChip);
+    if (!site.enabled) meta.append(node("span", "chip", "已停用"));
+    meta.append(node("span", "chip", site.source === "builtin" ? "内置" : "导入"));
+
+    const actions = node("div", "manage-actions");
+    actions.append(node("span", "grow"),
+      button(site, "delete", "删除", "danger sm", () => askDelete(site)));
+    card.append(head, meta, actions);
+    return card;
   }
 
   function renderManage() {
     const query = ui.manageSearch.value.trim().toLocaleLowerCase();
     const visible = state.sites.filter((site) =>
-      !query || `${site.name} ${site.origin}`.toLocaleLowerCase().includes(query));
-    ui.manageList.replaceChildren(...visible.map(renderManageRow));
+      !query || (site.name + " " + site.origin).toLocaleLowerCase().includes(query));
+    ui.manageList.replaceChildren(...visible.map(renderManageCard));
     ui.manageList.setAttribute("aria-busy", String(state.loading));
     ui.manageVisible.textContent = state.sites.length
-      ? `显示 ${visible.length} / ${state.sites.length} 个站点` : "本地站点清单";
+      ? "显示 " + visible.length + " / " + state.sites.length + " 个站点" : "本地站点清单";
     ui.manageEmpty.hidden = visible.length > 0 || state.loading || !state.ready;
   }
 
   function render() {
     const focused = document.activeElement?.id;
-    const manageFocused = state.view === "manage";
     ui.viewDashboard.setAttribute("aria-selected", String(state.view === "dashboard"));
     ui.viewManage.setAttribute("aria-selected", String(state.view === "manage"));
     ui.dashboardView.hidden = state.view !== "dashboard";
     ui.manageView.hidden = state.view !== "manage";
+
     const visible = state.sites.filter(matches);
     const grouped = new Map(GROUPS.map((group) => [group.key, []]));
     for (const site of visible) grouped.get(groupOf(site)).push(site);
@@ -392,34 +384,49 @@
       .map((group) => renderGroup(group, grouped.get(group.key)))
       .filter(Boolean));
     ui.list.setAttribute("aria-busy", String(state.loading));
-    ui.count.textContent = state.ready || state.sites.length ? state.sites.length : "—";
-    ui.done.textContent = state.ready || state.sites.length ? state.sites.filter(isConfirmed).length : "—";
-    ui.attention.textContent = state.ready || state.sites.length
-      ? state.sites.filter((site) => !site.bound || isUnresolved(site) || NEEDS_HUMAN.has(site.last_result?.state)).length : "—";
-    ui.ready.textContent = state.ready || state.sites.length ? state.sites.filter(canExecute).length : "—";
-    ui.uncertain.textContent = state.ready || state.sites.length ? state.sites.filter(isUnresolved).length : "—";
-    ui.disabledCount.textContent = state.ready || state.sites.length ? state.sites.filter((site) => !site.enabled).length : "—";
-    ui.visible.textContent = state.sites.length ? `显示 ${visible.length} / ${state.sites.length} 个站点` : "本地站点清单";
+
+    const ready = state.ready || state.sites.length > 0;
+    const num = (value) => (ready ? value : "—");
+    get("site-count").textContent = num(state.sites.length);
+    get("done-count").textContent = num(state.sites.filter(isConfirmed).length);
+    get("attention-count").textContent = num(state.sites.filter((site) =>
+      !site.bound || isUnresolved(site) || NEEDS_HUMAN.has(site.last_result?.state)).length);
+    get("ready-count").textContent = num(state.sites.filter(canExecute).length);
+    get("uncertain-count").textContent = num(state.sites.filter(isUnresolved).length);
+    get("disabled-count").textContent = num(state.sites.filter((site) => !site.enabled).length);
+
+    ui.visible.textContent = state.sites.length
+      ? "显示 " + visible.length + " / " + state.sites.length + " 个站点" : "本地站点清单";
     ui.empty.hidden = visible.length > 0 || state.loading || !state.ready;
     ui.emptyTitle.textContent = state.sites.length ? "没有匹配的站点" : "从本地清单开始";
-    ui.emptyText.textContent = state.sites.length ? "换一个关键词或状态筛选试试。" : "请先运行 python -m daily_checkin init，或用 import-backup 导入元数据。";
+    ui.emptyText.textContent = state.sites.length
+      ? "换个关键词或状态筛选试试。"
+      : "请先运行 python -m daily_checkin init，或用 import-backup 导入元数据。";
+
     ui.refresh.disabled = state.loading || state.sending;
     ui.checkAll.disabled = !state.ready || busy() || !state.sites.some((site) => site.enabled);
     ui.executeAll.disabled = !state.ready || busy() || !state.sites.some(canExecute);
-    ui.connection.textContent = state.ready ? "本机已连接" : (state.loading ? "正在连接" : "连接未就绪");
+
+    ui.connection.dataset.state = state.ready ? "ok" : (state.loading ? "loading" : "error");
+    ui.connectionText.textContent = state.ready ? "已连接" : (state.loading ? "连接中" : "未连接");
+
     ui.job.dataset.running = String(Boolean(state.job.running));
+    ui.jobBanner.hidden = !state.job.running && !state.job.error;
     ui.job.textContent = state.job.running
-      ? (state.pollPaused ? "后台任务可能仍在进行；自动刷新已暂停，请点「刷新列表」。"
-        : state.job.kind === "login" ? "等待专用浏览器登录与人工处理，请勿重复操作。" : "后台正在处理站点，请勿重复提交。")
-      : (state.ready ? "当前没有界面任务。查询或签到，由你发起。" : "无法确认后台状态，请检查本机服务并刷新。");
+      ? (state.pollPaused
+        ? "后台任务可能仍在进行；自动刷新已暂停，点击「刷新」查看。"
+        : state.job.kind === "login"
+          ? "等待专用浏览器完成登录，请勿重复操作…"
+          : "正在处理站点（已完成 " + state.job.results.length + " 个）…")
+      : (state.job.error || "当前没有界面任务。");
     renderManage();
     if (focused) get(focused)?.focus({preventScroll: true});
-    if (manageFocused && state.view === "manage") return;
   }
 
   function renderSolver() {
-    const configured = (name) => state.solver[`${name}_configured`] ? "已配置" : "未配置";
-    ui.solver.textContent = `SolverQ：${configured("solverq")}；Pigeon：${configured("pigeon")}。默认不使用，密钥仅从环境变量读取。`;
+    const configured = (name) => state.solver[name + "_configured"] ? "已配置" : "未配置";
+    ui.solver.textContent = "SolverQ：" + configured("solverq") + "；Pigeon：" + configured("pigeon")
+      + "。默认不使用，密钥仅从环境变量读取。";
   }
 
   function schedulePoll() {
@@ -437,7 +444,7 @@
         state.job = await api("/api/job");
         const data = await api("/api/sites");
         state.sites = data.sites;
-        ui.updated.textContent = `本机更新 ${new Date().toLocaleTimeString("zh-CN", {hour12: false})}`;
+        ui.updated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", {hour12: false});
         if (state.job.error) showNotice(state.job.error);
         render();
         schedulePoll();
@@ -464,17 +471,21 @@
     try {
       if (session) {
         const data = await api("/api/session");
-        if (typeof data.csrf_token !== "string" || !data.csrf_token) throw new DisplayError("本机服务未提供有效会话，请重新启动后刷新。");
+        if (typeof data.csrf_token !== "string" || !data.csrf_token) {
+          throw new DisplayError("服务未提供有效会话，请重启后刷新。");
+        }
         state.csrfToken = data.csrf_token;
         state.solver = data.solver || {};
         renderSolver();
       }
       const [data, job] = await Promise.all([api("/api/sites"), api("/api/job")]);
-      if (!Array.isArray(data.sites) || typeof job.running !== "boolean") throw new DisplayError("本机记录格式不正确，请检查服务版本。");
+      if (!Array.isArray(data.sites) || typeof job.running !== "boolean") {
+        throw new DisplayError("记录格式不正确，请检查服务版本。");
+      }
       state.sites = data.sites;
       state.job = job;
       state.ready = Boolean(state.csrfToken);
-      ui.updated.textContent = `本机更新 ${new Date().toLocaleTimeString("zh-CN", {hour12: false})}`;
+      ui.updated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", {hour12: false});
       if (job.error) showNotice(job.error);
     } catch (error) {
       state.ready = false;
@@ -500,7 +511,7 @@
       await refresh({session: false});
     } catch (error) {
       state.ready = false;
-      showNotice(`${error.message} 未自动重试，请先刷新状态。`);
+      showNotice(error.message + " 未自动重试，请先刷新状态。");
     } finally {
       state.sending = false;
       render();
@@ -511,12 +522,13 @@
 
   function runSites(siteIds, execute) {
     return perform("/api/run", {site_ids: siteIds, execute}, "POST", execute
-      ? "签到请求已交给后台；只有站点明确回执才会显示为已确认。"
-      : "已请求只读查询，不会提交签到。结果未知时也不会补投。");
+      ? "签到请求已交给后台；站点明确回执后才会显示为已签到。"
+      : "已请求只读查询，不会提交签到。");
   }
 
   function patchSite(site, changes) {
-    return perform(`/api/sites/${encodeURIComponent(site.id)}`, changes, "PATCH", "站点设置已保存；此操作不会发起签到或登录。");
+    return perform("/api/sites/" + encodeURIComponent(site.id), changes, "PATCH",
+      "站点设置已保存。");
   }
 
   async function setGroupEnabled(sites, next) {
@@ -525,15 +537,15 @@
     if (!targets.length) return;
     for (const site of targets) {
       try {
-        await perform(`/api/sites/${encodeURIComponent(site.id)}`, {enabled: next}, "PATCH", null);
+        await perform("/api/sites/" + encodeURIComponent(site.id), {enabled: next}, "PATCH", null);
       } catch (error) {
-        showNotice(`${site.name}：${error.message}`);
+        showNotice(site.name + "：" + error.message);
         break;
       }
     }
     showNotice(next
-      ? `已请求启用 ${targets.length} 个站点；仅改变参与范围，不会立即签到。`
-      : `已请求停用 ${targets.length} 个站点；已发出的签到不受影响。`, "info");
+      ? "已启用 " + targets.length + " 个站点；仅改变参与范围，不会立即签到。"
+      : "已停用 " + targets.length + " 个站点；已发出的签到不受影响。", "info");
   }
 
   function askExecute(ids = null) {
@@ -541,35 +553,37 @@
     const sites = state.sites.filter((site) => canExecute(site) && (ids === null || ids.includes(site.id)));
     if (!sites.length) return;
     state.confirmation = {kind: "run", ids: sites.map((site) => site.id)};
-    ui.dialogTitle.textContent = "确认实际签到";
-    ui.dialogDescription.textContent = `即将向以下 ${sites.length} 个站点请求签到。搜索和筛选不会改变批量范围；已停用、未绑定、已确认和待核对站点不在此次范围内。`;
+    ui.dialogTitle.textContent = "签到 " + sites.length + " 个站点";
+    ui.dialogDescription.textContent = "后台会先核验账户与当日回执，再决定是否提交；结果未知不会自动重投。";
     ui.targets.replaceChildren(...sites.map((site) => node("li", "", site.name)));
-    ui.safety.textContent = "这不是状态查询。后台会先核验账户与当天回执，再决定是否提交；结果未知不自动重投。部分站点时区尚未确认。";
-    ui.confirm.textContent = "确认实际签到";
+    ui.safety.textContent = "这是实际签到，不只是查询。已停用、未绑定、已签到的站点不在范围内。";
+    ui.confirm.textContent = "确认签到";
     ui.dialog.showModal();
   }
+
   function askLogin(site) {
     if (!state.ready || busy()) return;
     const daily = site.login_surface === "daily";
     state.confirmation = {kind: "login", id: site.id};
     ui.dialogTitle.textContent = daily ? "在日常浏览器中登录" : "在专用浏览器中登录";
     ui.dialogDescription.textContent = daily
-      ? "点击继续后，会在你的日常浏览器中打开本机助手页。请用已有登录状态完成授权；未登录时按站点提示登录即可。"
-      : "点击继续后，后台才会打开此工具专用的浏览器。请手动完成登录、授权、二次验证；不要登录成其他账户。";
-    ui.targets.replaceChildren(node("li", "", `${site.name} · ${site.origin}`));
+      ? "继续后会在日常浏览器打开助手页，用已有登录状态完成授权。"
+      : "继续后会打开工具专用浏览器，请手动完成登录与验证；不要登录成其他账户。";
+    ui.targets.replaceChildren(node("li", "", site.name + " · " + site.origin));
     ui.safety.textContent = daily
-      ? "需先安装「Daily Checkin 登录助手」扩展（见 README）。凭证不写入页面或日志；身份核验与绑定流程与专用浏览器一致。"
-      : "不会读取或复制日常 Chrome 配置。首次登录须以站点身份接口核验后绑定；已有绑定不允许换号。登录完成不等于签到完成，人工处理状态不会被隐藏。";
+      ? "需先安装「Daily Checkin 登录助手」扩展。"
+      : "不读取日常浏览器配置；身份核验后绑定，已有绑定不允许换号。";
     ui.confirm.textContent = daily ? "打开日常浏览器" : "打开专用浏览器";
     ui.dialog.showModal();
   }
+
   function askDelete(site) {
     if (!state.ready || busy()) return;
     state.confirmation = {kind: "delete", id: site.id};
     ui.dialogTitle.textContent = "删除站点";
-    ui.dialogDescription.textContent = "即将从本机删除以下站点，包括它的本地回执、冷却记录和站点设置。此操作不可恢复；不会访问该网站，也不会撤销已发出的签到。";
-    ui.targets.replaceChildren(node("li", "", `${site.name} · ${site.origin}`));
-    ui.safety.textContent = "此操作不可恢复。删除全部站点后重启服务，会自动恢复 19 个内置站点；导入过的站点需重新导入。删除期间如有后台任务运行会先被拒绝。";
+    ui.dialogDescription.textContent = "将从本机删除该站点的元数据、回执与设置。不可恢复，但不会访问网站。";
+    ui.targets.replaceChildren(node("li", "", site.name + " · " + site.origin));
+    ui.safety.textContent = "删除不可恢复；删除全部站点后重启服务会恢复内置站点，导入过的站点需重新导入。";
     ui.confirm.textContent = "确认删除";
     ui.dialog.showModal();
   }
@@ -580,17 +594,19 @@
     ui.dialog.close();
     if (!confirmation || !state.ready || busy()) return;
     if (confirmation.kind === "login") {
-      await perform(`/api/sites/${encodeURIComponent(confirmation.id)}/login`, {}, "POST", "登录处理已请求。请在专用浏览器手动完成；也可随时取消并保留待处理状态。");
+      await perform("/api/sites/" + encodeURIComponent(confirmation.id) + "/login", {}, "POST",
+        "登录已请求，请在打开的浏览器窗口完成。");
     } else if (confirmation.kind === "delete") {
       const stillPresent = state.sites.some((site) => site.id === confirmation.id);
       if (!stillPresent) {
-        showNotice("站点已经不在本地清单中，无需删除。");
+        showNotice("站点已经不在清单中，无需删除。");
         return;
       }
-      await perform(`/api/sites/${encodeURIComponent(confirmation.id)}`, undefined, "DELETE",
-        "站点已删除。若为误删，可重新运行 init 或 import-backup 恢复对应元数据。");
+      await perform("/api/sites/" + encodeURIComponent(confirmation.id), undefined, "DELETE",
+        "站点已删除。误删可用 init 或 import-backup 恢复元数据。");
     } else {
-      const stillEligible = confirmation.ids.every((id) => state.sites.some((site) => site.id === id && canExecute(site)));
+      const stillEligible = confirmation.ids.every((id) =>
+        state.sites.some((site) => site.id === id && canExecute(site)));
       if (!stillEligible) {
         showNotice("站点状态已变化，此次没有提交。请刷新后重新确认。");
         return;
@@ -601,6 +617,7 @@
   ui.cancel.addEventListener("click", () => { state.confirmation = null; ui.dialog.close(); });
   ui.dialog.addEventListener("cancel", () => { state.confirmation = null; });
   ui.dialog.addEventListener("close", () => { state.confirmation = null; });
+
   ui.search.addEventListener("input", render);
   ui.filter.addEventListener("change", render);
   ui.refresh.addEventListener("click", () => { ui.notice.hidden = true; return refresh(); });
@@ -610,18 +627,19 @@
   ui.viewManage.addEventListener("click", () => { state.view = "manage"; render(); });
   ui.manageSearch.addEventListener("input", render);
   ui.manageRefresh.addEventListener("click", () => { ui.notice.hidden = true; return refresh(); });
-  const TILES = [["tile-all", "all"], ["tile-confirmed", "confirmed"], ["tile-ready", "ready"],
-    ["tile-attention", "attention"], ["tile-uncertain", "uncertain"], ["tile-disabled", "disabled"]];
-  for (const [id, filterValue] of TILES) {
+
+  for (const [id, filterValue] of [["tile-all", "all"], ["tile-confirmed", "confirmed"],
+    ["tile-ready", "ready"], ["tile-attention", "attention"], ["tile-uncertain", "uncertain"],
+    ["tile-disabled", "disabled"]]) {
     const tile = get(id);
     if (!tile) continue;
-    tile.dataset.filter = filterValue;
     tile.addEventListener("click", () => {
       if (tile.disabled) return;
       ui.filter.value = ui.filter.value === filterValue ? "all" : filterValue;
       render();
     });
   }
+
   for (const type of ["pointerdown", "keydown"]) {
     document.addEventListener(type, () => { state.lastInteraction = Date.now(); });
   }
@@ -633,5 +651,6 @@
       render();
     }
   });
+
   refresh();
 })();
