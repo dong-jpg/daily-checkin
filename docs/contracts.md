@@ -24,6 +24,8 @@ class SiteConfig:
     solver: str = "none"
     source: str = "builtin"
     version: int = 1
+    # Sub2api lottery automation: off | bonus | free | paid (k40 ships "free")
+    lottery: str = "off"
 
 @dataclass(frozen=True)
 class HttpResponse:
@@ -53,6 +55,9 @@ class RunResult:
     day: str | None = None
     reward: float | int | None = None
     reward_unit: str = "quota"
+    # The day's lottery report for a sub2api site that drew; display only,
+    # the stored copy lives in the lotteries table.
+    lottery: dict | None = None
 
 @dataclass(frozen=True)
 class Challenge:
@@ -117,9 +122,11 @@ Store(data_dir: Path) creates private SQLite. Methods:
 - upsert_sites(sites: list[SiteConfig]) -> int (merge by origin; preserve existing
   route knowledge and an already bound UID; reject conflicting UID)
 - update_site(id, **changes) -> SiteConfig (only enabled/login_method/login_surface/
-  solver; expected_uid is set only through bind_identity; increments version)
-- delete_site(id) -> None (removes the site row plus its receipts and cooldowns
-  in one transaction; KeyError if unknown; re-adding the same origin starts fresh)
+  solver/lottery; expected_uid is set only through bind_identity; increments version;
+  a stored config that predates the lottery field adopts the built-in default
+  when upsert_sites merges a built-in whose origin already exists)
+- delete_site(id) -> None (removes the site row plus its receipts, cooldowns and
+  lotteries in one transaction; KeyError if unknown; re-adding the same origin starts fresh)
 - bind_identity(id, uid: str) -> SiteConfig (reject existing mismatched UID)
 - receipt(site_id, uid, day) -> dict | None
 - begin_attempt(site_id, uid, day, now: float, *, expected_version: int | None = None) -> bool (atomic; refuses terminal,
@@ -133,6 +140,10 @@ Store(data_dir: Path) creates private SQLite. Methods:
   (preserves attempt count and confirmed receipts/rewards; tracks retry_after from
   response receipt time, not mutation admission time)
 - latest_results() -> dict[str, dict]; last results for UI, no credentials
+- record_lottery(site_id, uid, day, report: dict, now: float) -> None (one JSON
+  report per site/uid/day; a later run replaces the same day's copy; rejects
+  non-JSON-encodable reports)
+- latest_lotteries() -> dict[str, dict]; the newest lottery report per site
 
 Both result-recording methods atomically persist explicit Retry-After in a
 separate cross-day read cooldown. Invalid/missing rate-limit waits fall back to
@@ -160,14 +171,14 @@ or URLs may be submitted to execution endpoints. One background job at a time.
 
 - GET /api/session -> {csrf_token, solver: {solverq_configured,pigeon_configured,limit}}
 - GET /api/sites -> {sites: [{id,name,origin,family,enabled,login_method,solver,
-  bound,timezone,timezone_verified,source,last_result: null|{state,message,day,
-  reward,reward_unit,updated_at}}]}
+  lottery,lottery_report,bound,timezone,timezone_verified,source,last_result:
+  null|{state,message,day,reward,reward_unit,updated_at}}]}
 - GET /api/job -> {running: bool, kind: null|"run"|"login", site_id: null|string,
   results: list[RunResult], error: null|string}
   (results includes completed sites while the batch is still running)
 - POST /api/run body {site_ids: null|list[str], execute: bool}; 202 or 409 busy.
 - POST /api/sites/{id}/login body {}; 202 or 409 busy.
-- PATCH /api/sites/{id} body only {enabled?,login_method?,login_surface?,solver?}; returns site.
+- PATCH /api/sites/{id} body only {enabled?,login_method?,login_surface?,solver?,lottery?}; returns site.
 - DELETE /api/sites/{id} -> {deleted: id}; 404 unknown; 409 while a background
   job runs or another process holds the execution lock. Local metadata only;
   create_app re-seeds built-ins only when the sites table is empty at startup.
@@ -233,6 +244,25 @@ localStorage keys (`auth_token`, `refresh_token`, `token_expires_at`,
 `auth_user`) — nothing secret is returned to Python. A missing pair, a
 rejected password or a second attempt in the same session fails closed to
 `needs_verification` / `needs_login`; manual login stays the fallback.
+
+## Sub2api daily lottery
+
+`SiteConfig.lottery` ("off" by default; k40 ships "free") opts a sub2api site
+into the family's own daily lottery. sub2api_lottery.run() first reads GET
+/api/v1/lottery/status and stops on any closed window; each POST
+/api/v1/lottery carries a fresh random idempotency key and is followed by a
+fresh random pause (2-6 s) so the timing never looks automated. "bonus" draws
+are the site's gifted rounds, "free" spends free quota, and only the explicit
+"paid" mode may spend real balance; _MAX_DRAWS bounds the sequence. The
+report aggregates only numbers the site returned (costs, prizes, per-draw
+items, stopped, error) and never propagates a failure: Runner._lottery_after
+runs it only after the same day's check-in was confirmed, records it in the
+lotteries table per site/uid/day, and a lottery error can never rewrite a
+check-in verdict. The UI shows the stored copy on the site card and the 今日总览
+tab as site.lottery_report (via Store.latest_lotteries); the /api/job snapshot
+additionally carries it as RunResult.lottery. The browser guard admits the two lottery routes for the
+sub2api family and exactly one fixed draw body shape, riding the same one-shot
+grant as the check-in request.
 
 ## Rainyun page family
 

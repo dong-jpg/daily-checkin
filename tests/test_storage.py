@@ -1,3 +1,5 @@
+import json
+import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -91,6 +93,60 @@ def test_updates_increment_version_and_reject_sensitive_fields(store):
         store.update_site("test", origin="https://other.test")
     with pytest.raises(ValueError):
         store.update_site("test", expected_uid="8")
+
+
+def test_lottery_preference_is_updateable_and_validated(store):
+    site = store.update_site("test", lottery="free")
+    assert site.lottery == "free"
+    with pytest.raises(ValueError):
+        store.update_site("test", lottery="jackpot")
+
+
+def test_a_config_that_predates_lottery_adopts_the_builtin_default(store):
+    store.upsert_sites([SiteConfig("k40", "K40", "https://k40.example", family="sub2api")])
+    # Simulate a row written before the lottery field existed.
+    db = sqlite3.connect(store.path)
+    config = json.loads(db.execute("SELECT config FROM sites WHERE id='k40'").fetchone()[0])
+    del config["lottery"]
+    db.execute("UPDATE sites SET config=? WHERE id='k40'", (json.dumps(config),))
+    db.commit()
+    db.close()
+    assert store.get_site("k40").lottery == "off"
+    store.upsert_sites([SiteConfig("k40", "K40", "https://k40.example",
+                                   family="sub2api", lottery="free")])
+    assert store.get_site("k40").lottery == "free"
+    # A preference the user actually set is never overwritten by the default.
+    store.update_site("k40", lottery="bonus")
+    store.upsert_sites([SiteConfig("k40", "K40", "https://k40.example",
+                                   family="sub2api", lottery="free")])
+    assert store.get_site("k40").lottery == "bonus"
+
+
+def test_lottery_reports_are_per_site_and_replace_the_same_day(store):
+    report = {"day": "2026-10-30", "mode": "free", "draws": 2, "items": [],
+              "cost_free": 176.0, "cost_paid": 0.0, "cost_activity": 0.0,
+              "won_free": 30.0, "won_paid": 0.0, "won_activity": 0.0,
+              "stopped": "done", "error": None}
+    store.record_lottery("test", "7", "2026-10-30", report, 1000)
+    report["draws"] = 3
+    store.record_lottery("test", "7", "2026-10-30", report, 2000)
+    assert store.latest_lotteries()["test"]["draws"] == 3
+    store.record_lottery("test", "7", "2026-10-31", {"day": "2026-10-31", "draws": 1}, 3000)
+    assert store.latest_lotteries()["test"]["day"] == "2026-10-31"
+
+
+def test_lottery_reports_reject_non_json_payloads(store):
+    with pytest.raises(ValueError):
+        store.record_lottery("test", "7", "2026-10-30", {"draws": float("nan")}, 1000)
+    with pytest.raises(ValueError):
+        store.record_lottery("test", "7", "", {}, 1000)
+    assert store.latest_lotteries() == {}
+
+
+def test_deleting_a_site_removes_its_lottery_reports(store):
+    store.record_lottery("test", "7", "2026-10-30", {"day": "2026-10-30", "draws": 1}, 1000)
+    store.delete_site("test")
+    assert store.latest_lotteries() == {}
 
 
 def test_bound_identity_cannot_change_silently(store):

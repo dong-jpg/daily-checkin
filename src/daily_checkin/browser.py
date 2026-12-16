@@ -617,6 +617,12 @@ class BrowserTransport:
         allowed = {("GET", self.site.user_path)}
         if self.site.family == "newapi":
             allowed.add(("GET", "/api/status"))
+        if self.site.family == "sub2api":
+            # The daily lottery rides the same one-shot grant as the check-in.
+            from .sub2api_lottery import DRAW_PATH, STATUS_PATH
+
+            allowed.add(("GET", STATUS_PATH))
+            allowed.add(("POST", DRAW_PATH))
         # A tenant-scoped route is admitted by _tenant_template_route only; the
         # unexpanded template itself must never count as a registered path.
         if self.site.status_path and _TENANT_PLACEHOLDER not in self.site.status_path:
@@ -1338,8 +1344,17 @@ class BrowserTransport:
             raise ValueError("Invalid request body")
         if json_body:
             token = json_body.get("turnstile_token")
-            if (self.site.family not in {"sub2api", "sidrune"} or set(json_body) != {"turnstile_token"}
-                    or not isinstance(token, str) or not re.fullmatch(r"[\x21-\x7e]{0,16384}", token)):
+            if (self.site.family in {"sub2api", "sidrune"} and set(json_body) == {"turnstile_token"}
+                    and isinstance(token, str) and re.fullmatch(r"[\x21-\x7e]{0,16384}", token)):
+                pass
+            elif (self.site.family == "sub2api"
+                    and set(json_body) == {"cost_type", "idempotency_key", "boost"}
+                    and json_body["cost_type"] in {"bonus", "free", "paid", "activity"}
+                    and isinstance(json_body["idempotency_key"], str)
+                    and re.fullmatch(r"[A-Za-z0-9-]{16,64}", json_body["idempotency_key"])
+                    and isinstance(json_body["boost"], bool)):
+                pass
+            else:
                 raise ValueError("Request body is not registered")
         try:
             if len(json.dumps(json_body, allow_nan=False)) > 32768:

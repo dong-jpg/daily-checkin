@@ -22,6 +22,10 @@ class SiteConfig:
     solver: str = "none"
     source: str = "builtin"
     version: int = 1
+    #: Sub2api lottery automation: off, or which cost types a daily round may
+    #: spend, in order ("bonus" = the site's gifted draws, "free" = free
+    #: quota, "paid" = real balance -- only the explicit mode ever touches it).
+    lottery: str = "off"
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,9 @@ class RunResult:
     day: str | None = None
     reward: float | int | None = None
     reward_unit: str = "quota"
+    #: The day's lottery report for a sub2api site that drew; display only,
+    #: the stored copy lives in the lotteries table.
+    lottery: dict | None = None
 
 
 @dataclass(frozen=True)

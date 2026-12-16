@@ -113,6 +113,33 @@ class Runner:
         return self._save(site, day, observation, received_at, pending=pending or admitted,
                           preflight=execute and not admitted)
 
+    def _lottery_after(self, site, transport, day, execute, result: RunResult) -> RunResult:
+        """The daily lottery follows a confirmed check-in; it never rewrites it.
+
+        Strictly best-effort: any failure, in the draws or in recording, keeps
+        the check-in verdict untouched -- an exception here must not fall into
+        the caller's error handler and overwrite a saved receipt.
+        """
+        if not execute or result.state not in CONFIRMED:
+            return result
+        if site.family != "sub2api" or site.lottery == "off":
+            return result
+        from . import sub2api_lottery
+
+        try:
+            report = sub2api_lottery.run(site, transport, day=day)
+        except Exception:
+            return result
+        if not report:
+            return result
+        if site.expected_uid:
+            try:
+                self.store.record_lottery(site.id, site.expected_uid, day, report,
+                                          self.clock().timestamp())
+            except Exception:
+                pass
+        return replace(result, lottery=report)
+
     def run_site(self, site_id, *, execute=False) -> RunResult:
         # Internal operation. The public run/login methods own the process lock.
         site = self.store.get_site(site_id)
@@ -154,7 +181,8 @@ class Runner:
             observed = self._validate_observation(adapter.status(day), day)
             received_at = self.clock().timestamp()
             if observed.state in CONFIRMED:
-                return self._save(site, day, observed, received_at)
+                return self._lottery_after(site, transport, day, execute,
+                                          self._save(site, day, observed, received_at))
             if pending:
                 if observed.state in {"due", "ready", "uncertain"}:
                     observed = replace(observed, state="uncertain", message=MESSAGES["uncertain"], reward=None)
@@ -196,7 +224,7 @@ class Runner:
                 if confirmation.state not in CONFIRMED:
                     confirmation = replace(confirmation, state="uncertain", message=MESSAGES["uncertain"], reward=None)
                 result = self._save(site, day, confirmation, received_at, pending=True)
-            return result
+            return self._lottery_after(site, transport, day, execute, result)
         except Exception as error:
             # Capture operation errors before context cleanup adds its own delay/error.
             return self._error_result(site, day, error, pending=pending, execute=execute, admitted=admitted)

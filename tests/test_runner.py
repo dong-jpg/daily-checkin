@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from daily_checkin import sub2api_lottery
 from daily_checkin.locking import BusyError, ProcessLock
 from daily_checkin.models import Challenge, CheckinError, HttpResponse, Identity, Observation, SiteConfig
 from daily_checkin.runner import Runner
@@ -669,3 +670,59 @@ def test_real_adapter_http_rate_limit_persists_safe_pending_cooldown(setup, phas
     Runner(Store(store.data_dir), Factory(scenario), clock=clock).run(execute=True)
     assert calls == calls_before
     assert scenario.opens == 1
+
+
+@pytest.fixture
+def lottery_setup(tmp_path):
+    store = Store(tmp_path)
+    store.upsert_sites([SiteConfig("k40", "K40", "https://k40.example", family="sub2api",
+                                   user_path="/api/v1/auth/me", checkin_path="/api/v1/check-in",
+                                   status_path="/api/v1/check-in/status",
+                                   expected_uid="7", lottery="free")])
+    scenario = Scenario()
+    scenario.statuses = [Observation("already", day=DAY, reward=210)]
+    scenario.submission = Observation("success", day=DAY, reward=210)
+    runner = Runner(store, Factory(scenario), clock=lambda: NOW,
+                    adapter_factory=lambda site, transport: transport)
+    return store, scenario, runner
+
+
+REPORT = {"day": DAY, "mode": "free", "draws": 2, "items": [],
+          "cost_free": 176.0, "cost_paid": 0.0, "cost_activity": 0.0,
+          "won_free": 30.0, "won_paid": 0.0, "won_activity": 0.0,
+          "stopped": "done", "error": None}
+
+
+def test_a_confirmed_execute_round_follows_with_the_daily_lottery(lottery_setup, monkeypatch):
+    store, scenario, runner = lottery_setup
+    seen = {}
+
+    def fake_run(site, transport, *, day=None, sleep=None, delay=None):
+        seen.update(site=site, transport=transport, day=day)
+        return dict(REPORT)
+
+    monkeypatch.setattr(sub2api_lottery, "run", fake_run)
+    result = runner.run(execute=True)[0]
+    assert result.state == "already"
+    assert seen["day"] == DAY and seen["transport"] is scenario
+    assert result.lottery == REPORT
+    assert store.latest_lotteries()["k40"]["draws"] == 2
+
+
+def test_the_lottery_never_runs_on_a_dry_round_or_a_disabled_preference(lottery_setup, monkeypatch):
+    store, scenario, runner = lottery_setup
+    monkeypatch.setattr(sub2api_lottery, "run",
+                        lambda *args, **kwargs: pytest.fail("The lottery must not run"))
+    assert runner.run()[0].lottery is None
+    assert store.latest_lotteries() == {}
+    store.update_site("k40", lottery="off")
+    assert runner.run(execute=True)[0].lottery is None
+
+
+def test_a_lottery_failure_keeps_the_checkin_verdict(lottery_setup, monkeypatch):
+    store, scenario, runner = lottery_setup
+    monkeypatch.setattr(sub2api_lottery, "run",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("draw-boom")))
+    result = runner.run(execute=True)[0]
+    assert result.state == "already" and result.lottery is None
+    assert store.latest_lotteries() == {}

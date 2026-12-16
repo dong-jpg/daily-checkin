@@ -70,7 +70,8 @@ def validate_site(site: SiteConfig) -> None:
                            "altare"}:
         raise ValueError("Unsupported site family")
     if (site.login_method not in {"manual", "linuxdo", "github", "rainyun-auto", "sub2api-auto"}
-            or site.solver not in {"none", "solverq", "pigeon"}):
+            or site.solver not in {"none", "solverq", "pigeon"}
+            or site.lottery not in {"off", "bonus", "free", "paid"}):
         raise ValueError("Unsupported site option")
     if site.login_surface not in {"dedicated", "daily"}:
         raise ValueError("Unsupported login surface")

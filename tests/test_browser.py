@@ -1951,3 +1951,34 @@ def test_sub2api_auto_login_restores_the_guard_after_a_failed_call(monkeypatch):
 def test_sub2api_auto_login_is_closed_to_other_site_families():
     with pytest.raises(ValueError):
         transport().sub2api_auto_login()
+
+
+def test_sub2api_lottery_routes_are_registered_for_the_page_family():
+    instance = sub2api_transport(FakePage(url=SUB2API_PAGE))
+    assert instance.request("GET", "/api/v1/lottery/status").status == 200
+    body = {"cost_type": "free", "idempotency_key": "a" * 32, "boost": False}
+    assert instance.request("POST", "/api/v1/lottery", json_body=body).status == 200
+
+
+@pytest.mark.parametrize("body", [
+    {"cost_type": "jackpot", "idempotency_key": "a" * 32, "boost": False},
+    {"cost_type": "free", "idempotency_key": "short", "boost": False},
+    {"cost_type": "free", "idempotency_key": "a" * 65, "boost": False},
+    {"cost_type": "free", "idempotency_key": "a b c d e f g h i j k l", "boost": False},
+    {"cost_type": "free", "idempotency_key": "a" * 32, "boost": "false"},
+    {"cost_type": "free", "idempotency_key": "a" * 32, "boost": False, "extra": 1},
+    {"cost_type": "free"},
+])
+def test_sub2api_lottery_draw_bodies_outside_the_registered_shape_are_refused(body):
+    instance = sub2api_transport(FakePage(url=SUB2API_PAGE))
+    with pytest.raises(ValueError):
+        instance.request("POST", "/api/v1/lottery", json_body=body)
+
+
+def test_sub2api_lottery_routes_stay_closed_to_other_site_families():
+    with pytest.raises(ValueError):
+        transport().request("GET", "/api/v1/lottery/status")
+    with pytest.raises(ValueError):
+        transport().request("POST", "/api/v1/lottery",
+                            json_body={"cost_type": "free",
+                                       "idempotency_key": "a" * 32, "boost": False})

@@ -23,7 +23,7 @@ def builtin_sites() -> list[SiteConfig]:
         SiteConfig("k40", "K40", "https://k40.shengqainbang.cn", family="sub2api",
                    user_path="/api/v1/auth/me", checkin_path="/api/v1/check-in",
                    status_path="/api/v1/check-in/status", page_path="/check-in",
-                   login_method="sub2api-auto"),
+                   login_method="sub2api-auto", lottery="free"),
         SiteConfig("100xlabs", "100xLabs", "https://sub.100xlabs.space", family="sub2api",
                    user_path="/api/v1/auth/me", checkin_path="/api/v1/check-in",
                    status_path="/api/v1/check-in/status", page_path="/check-in"),

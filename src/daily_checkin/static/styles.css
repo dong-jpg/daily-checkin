@@ -188,6 +188,9 @@ body {
   transition: transform .12s, border-color .12s;
 }
 .kpi:hover { transform: translateY(-1px); }
+
+.kpi-static { cursor: default; }
+.kpi-static:hover { transform: none; }
 .kpi[aria-pressed="true"] { border-color: var(--primary); }
 
 .kpi-num { font-size: 26px; font-weight: 750; line-height: 1.1; }
@@ -310,6 +313,8 @@ body {
 
 .card-reward { margin: 0; font-size: 12.5px; font-weight: 700; color: var(--success); }
 
+.card-lottery { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+
 .card-recent {
   margin: 0; font-size: 12.5px; color: var(--uncertain);
   background: var(--uncertain-soft); border-radius: 8px; padding: 6px 9px;
@@ -357,6 +362,26 @@ body {
   display: grid; gap: 12px;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
 }
+
+/* ---------- overview view ---------- */
+
+.ov-list { display: grid; gap: 10px; }
+
+.ov-row {
+  background: var(--surface); border: 1px solid var(--border);
+  border-left-width: 3px; border-radius: var(--radius);
+  padding: 10px 16px; box-shadow: var(--shadow);
+}
+.ov-row[data-kind="done"] { border-left-color: var(--success); }
+.ov-row[data-kind="failed"] { border-left-color: var(--danger); }
+.ov-row[data-kind="pending"] { border-left-color: var(--neutral); }
+
+.ov-row-head { display: flex; align-items: baseline; gap: 8px; }
+.ov-name { font-weight: 700; }
+.ov-line { margin: 4px 0 0; font-size: 13px; }
+.ov-row[data-kind="failed"] .ov-line { color: var(--danger); }
+.ov-row[data-kind="done"] .ov-line { color: var(--success); }
+.ov-lottery { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
 
 .manage-card {
   background: var(--surface); border: 1px solid var(--border);

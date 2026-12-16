@@ -4,7 +4,12 @@
   const get = (id) => document.getElementById(id);
   const ui = {
     viewDashboard: get("view-dashboard"), viewManage: get("view-manage"),
+    viewOverview: get("view-overview"),
     dashboardView: get("dashboard-view"), manageView: get("manage-view"),
+    overviewView: get("overview-view"),
+    ovDone: get("ov-done"), ovFailed: get("ov-failed"), ovPending: get("ov-pending"),
+    ovReward: get("ov-reward"), ovDraws: get("ov-draws"), ovLotteryNet: get("ov-lottery-net"),
+    ovList: get("ov-list"), ovCaption: get("ov-caption"),
     connection: get("connection-status"), connectionText: get("connection-text"),
     refresh: get("refresh"), checkAll: get("check-all"), executeAll: get("execute-all"),
     jobBanner: get("job-banner"), job: get("job-status"),
@@ -132,6 +137,34 @@
     return day ? state.job.results.find((result) => result?.site_id === site.id && result.day === day) || null : null;
   }
 
+  const fmt = (value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return "0";
+    return String(Math.round(n * 100) / 100);
+  };
+
+  function todayLottery(site) {
+    const report = site.lottery_report;
+    if (report && typeof report === "object" && report.day === siteDay(site) && report.draws > 0) {
+      return report;
+    }
+    return null;
+  }
+
+  function lotterySummary(report, day) {
+    if (!report || report.day !== day || !report.draws) return "";
+    const netFree = (report.won_free || 0) - (report.cost_free || 0);
+    const netPaid = (report.won_paid || 0) - (report.cost_paid || 0);
+    const parts = ["今日抽奖 " + report.draws + " 次",
+      "净 " + (netFree >= 0 ? "+" : "") + fmt(netFree) + " 免费额度"];
+    if (report.cost_paid || report.won_paid) {
+      parts.push("余额 " + (netPaid >= 0 ? "+" : "") + fmt(netPaid));
+    }
+    if (report.won_activity) parts.push("活动奖 +" + fmt(report.won_activity));
+    if (report.stopped === "error") parts.push("中断：" + (report.error || "未知原因"));
+    return parts.join(" · ");
+  }
+
   function canExecute(site) {
     const recent = currentRunResult(site);
     return site.enabled && site.bound && !isUnresolved(site) && !isConfirmed(site)
@@ -206,6 +239,9 @@
     login_surface: ["登录浏览器", [["dedicated", "专用浏览器"], ["daily", "日常浏览器 · 助手"]]],
     solver: ["验证服务", [["none", "不使用"], ["solverq", "SolverQ"], ["pigeon", "Pigeon"]]],
   };
+  // 抽奖只在 sub2api 家族存在，其余站点不显示这一行。
+  const LOTTERY_PREF = ["每日抽奖", [["off", "不抽"], ["bonus", "仅赠送次数"],
+    ["free", "优先用免费额度"], ["paid", "可用余额"]]];
 
   function prefRow(site, key, labelText, choices) {
     const row = node("div", "pref-row");
@@ -260,6 +296,8 @@
     if (typeof reward === "number" && Number.isFinite(reward)) {
       body.append(node("p", "card-reward", "+" + reward + " " + (site.last_result.reward_unit || "quota")));
     }
+    const lotteryLine = lotterySummary(site.lottery_report, siteDay(site));
+    if (lotteryLine) body.append(node("p", "card-lottery", lotteryLine));
     const recent = currentRunResult(site);
     if (recent) {
       const [runLabel] = Object.hasOwn(STATUS, recent.state) ? STATUS[recent.state] : STATUS.unknown;
@@ -286,6 +324,10 @@
     panel.hidden = !state.expanded.has(site.id);
     for (const [key, [labelText, choices]] of Object.entries(PREFS)) {
       panel.append(prefRow(site, key, labelText, choices));
+    }
+    if (site.family === "sub2api") {
+      const [labelText, choices] = LOTTERY_PREF;
+      panel.append(prefRow(site, "lottery", labelText, choices));
     }
 
     card.append(head, body, actions, settings, panel);
@@ -359,6 +401,89 @@
     return card;
   }
 
+  function renderOvRow(entry) {
+    const row = node("div", "ov-row");
+    row.dataset.kind = entry.kind;
+    const head = node("div", "ov-row-head");
+    head.append(node("span", "ov-name", entry.site.name), node("span", "card-origin", entry.site.origin));
+    const line = node("p", "ov-line");
+    if (entry.kind === "done") {
+      const reward = entry.result.reward;
+      line.textContent = "签到成功" + (typeof reward === "number" && Number.isFinite(reward)
+        ? " · +" + fmt(reward) + " " + (entry.result.reward_unit || "quota") : "");
+    } else if (entry.kind === "failed") {
+      line.textContent = "签到失败 · " + (entry.result.message || "站点没有给出原因");
+    } else if (entry.result?.day && entry.result.day !== siteDay(entry.site)) {
+      // The receipt is from an earlier day: show what it was, not its message,
+      // which would claim today's check-in as confirmed.
+      const doneLast = ["success", "already"].includes(entry.result.state);
+      line.textContent = "上次 " + entry.result.day + " · "
+        + (doneLast ? "已签到" : (entry.result.message || "未完成"));
+    } else {
+      line.textContent = "今日未确认 · " + (entry.result?.message || "尚未查询");
+    }
+    row.append(head, line);
+    if (entry.report) {
+      row.append(node("p", "ov-lottery", lotterySummary(entry.report, entry.report.day)));
+    }
+    return row;
+  }
+
+  function renderOverview() {
+    const entries = [];
+    let done = 0, failed = 0, pending = 0, draws = 0;
+    // Rewards keep their original unit; different units are never summed.
+    const rewardByUnit = new Map();
+    let netFree = 0, netPaid = 0, hasLottery = false, lotteryBroken = false;
+    for (const site of state.sites) {
+      if (!site.enabled) continue;
+      const result = site.last_result;
+      const today = Boolean(result && result.day === siteDay(site));
+      const report = todayLottery(site);
+      let kind;
+      if (today && ["success", "already"].includes(result.state)) {
+        kind = "done";
+        done += 1;
+        if (typeof result.reward === "number" && Number.isFinite(result.reward)) {
+          const unit = result.reward_unit || "quota";
+          rewardByUnit.set(unit, (rewardByUnit.get(unit) || 0) + result.reward);
+        }
+      } else if (today && result.state === "failed") {
+        kind = "failed";
+        failed += 1;
+      } else {
+        kind = "pending";
+        pending += 1;
+      }
+      if (report) {
+        hasLottery = true;
+        draws += report.draws;
+        netFree += (report.won_free || 0) - (report.cost_free || 0);
+        netPaid += (report.won_paid || 0) - (report.cost_paid || 0);
+        lotteryBroken = lotteryBroken || report.stopped === "error";
+      }
+      entries.push({site, kind, result, report});
+    }
+    const ready = state.ready || state.sites.length > 0;
+    const num = (value) => (ready ? String(value) : "—");
+    ui.ovDone.textContent = num(done);
+    ui.ovFailed.textContent = num(failed);
+    ui.ovPending.textContent = num(pending);
+    const rewardParts = [...rewardByUnit].map(([unit, sum]) => "+" + fmt(sum) + " " + unit);
+    ui.ovReward.textContent = ready ? (rewardParts.length ? rewardParts.join(" · ") : "+0") : "—";
+    ui.ovDraws.textContent = num(draws);
+    const netParts = [];
+    if (hasLottery) {
+      netParts.push((netFree >= 0 ? "+" : "") + fmt(netFree) + " 免费");
+      if (netPaid) netParts.push((netPaid >= 0 ? "+" : "") + fmt(netPaid) + " 余额");
+    }
+    if (lotteryBroken) netParts.push("有中断");
+    ui.ovLotteryNet.textContent = ready ? (netParts.length ? netParts.join(" · ") : "0") : "—";
+    ui.ovCaption.textContent = entries.length
+      ? "共 " + entries.length + " 个启用站点" : "没有启用的站点";
+    ui.ovList.replaceChildren(...entries.map(renderOvRow));
+  }
+
   function renderManage() {
     const query = ui.manageSearch.value.trim().toLocaleLowerCase();
     const visible = state.sites.filter((site) =>
@@ -374,8 +499,10 @@
     const focused = document.activeElement?.id;
     ui.viewDashboard.setAttribute("aria-selected", String(state.view === "dashboard"));
     ui.viewManage.setAttribute("aria-selected", String(state.view === "manage"));
+    ui.viewOverview.setAttribute("aria-selected", String(state.view === "overview"));
     ui.dashboardView.hidden = state.view !== "dashboard";
     ui.manageView.hidden = state.view !== "manage";
+    ui.overviewView.hidden = state.view !== "overview";
 
     const visible = state.sites.filter(matches);
     const grouped = new Map(GROUPS.map((group) => [group.key, []]));
@@ -420,6 +547,7 @@
           : "正在处理站点（已完成 " + state.job.results.length + " 个）…")
       : (state.job.error || "当前没有界面任务。");
     renderManage();
+    renderOverview();
     if (focused) get(focused)?.focus({preventScroll: true});
   }
 
@@ -625,6 +753,7 @@
   ui.executeAll.addEventListener("click", () => askExecute());
   ui.viewDashboard.addEventListener("click", () => { state.view = "dashboard"; render(); });
   ui.viewManage.addEventListener("click", () => { state.view = "manage"; render(); });
+  ui.viewOverview.addEventListener("click", () => { state.view = "overview"; render(); });
   ui.manageSearch.addEventListener("input", render);
   ui.manageRefresh.addEventListener("click", () => { ui.notice.hidden = true; return refresh(); });
 

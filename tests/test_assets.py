@@ -464,6 +464,62 @@ def test_site_preferences_use_allowlisted_patch_with_csrf():
     """)
 
 
+def test_overview_view_summarizes_today_rewards_failures_and_lottery():
+    run_ui("""
+      sites[0].family = 'sub2api';
+      sites[0].lottery = 'free';
+      sites[0].last_result = {state: 'success', day: today, reward: 210,
+        reward_unit: 'quota', message: 'done'};
+      sites[0].lottery_report = {day: today, mode: 'free', draws: 3, items: [],
+        cost_free: 176, cost_paid: 0, cost_activity: 0, won_free: 206, won_paid: 0,
+        won_activity: 0, stopped: 'done', error: null};
+      sites[1].last_result = {state: 'failed', day: today, message: 'REASON-SENTINEL'};
+      await element('refresh').emit('click');
+      assert.equal(element('overview-view').hidden, true);
+      await element('view-overview').emit('click');
+      assert.equal(element('overview-view').hidden, false);
+      assert.equal(element('dashboard-view').hidden, true);
+      assert.equal(element('ov-done').textContent, '1');
+      assert.equal(element('ov-failed').textContent, '1');
+      assert.equal(element('ov-pending').textContent, '1');
+      assert.equal(element('ov-reward').textContent, '+210 quota');
+      assert.equal(element('ov-draws').textContent, '3');
+      assert.ok(element('ov-lottery-net').textContent.includes('+30'),
+        'Net lottery quota subtracts the cost from the winnings');
+      const rows = descendants(element('ov-list')).filter(node => node.dataset.kind);
+      assert.equal(rows.length, 3, 'Only enabled sites are listed');
+      const failedRow = rows.find(node => node.dataset.kind === 'failed');
+      assert.ok(failedRow.textContent.includes('REASON-SENTINEL'),
+        'The site-supplied failure reason is shown');
+      const doneRow = rows.find(node => node.dataset.kind === 'done');
+      assert.ok(doneRow.textContent.includes('签到成功') && doneRow.textContent.includes('+210'));
+      assert.ok(doneRow.textContent.includes('净 +30 免费额度'),
+        'The lottery line shows draws minus cost');
+      assert.deepEqual(mutations(), [], 'The overview is read-only');
+    """)
+
+
+def test_lottery_preference_row_exists_only_for_sub2api_and_patches_with_csrf():
+    run_ui("""
+      sites[0].family = 'sub2api';
+      sites[0].lottery = 'free';
+      await element('refresh').emit('click');
+      await action('safe', 'settings').emit('click');
+      const select = descendants(row('safe')).find(node => node.dataset.action === 'lottery');
+      assert.ok(select, 'sub2api cards expose the daily lottery preference');
+      select.value = 'bonus';
+      await select.emit('change');
+      const patch = mutations().at(-1);
+      assert.equal(patch.method, 'PATCH');
+      assert.deepEqual(patch.body, {lottery: 'bonus'});
+      assert.equal(patch.headers['X-Checkin-Token'], 'LOCAL-CSRF-ONLY');
+      await element('refresh').emit('click');
+      await action('waiting', 'settings').emit('click');
+      assert.equal(descendants(row('waiting')).find(node => node.dataset.action === 'lottery'), undefined,
+        'Non-sub2api sites never see the lottery preference');
+    """)
+
+
 def test_login_is_explicit_not_automatic_navigation():
     run_ui("""
       await action('unbound', 'login').emit('click');

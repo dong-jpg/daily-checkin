@@ -206,6 +206,11 @@ class Store:
                     site_id TEXT NOT NULL, uid TEXT NOT NULL, read_retry_at REAL NOT NULL,
                     PRIMARY KEY (site_id, uid)
                 );
+                CREATE TABLE IF NOT EXISTS lotteries (
+                    site_id TEXT NOT NULL, uid TEXT NOT NULL, day TEXT NOT NULL,
+                    report TEXT NOT NULL, updated_at REAL NOT NULL,
+                    PRIMARY KEY (site_id, uid, day)
+                );
             """)
             # Backfill retained HTTP waits, not the default admission-only delay.
             db.execute("""INSERT INTO cooldowns(site_id,uid,read_retry_at)
@@ -251,8 +256,14 @@ class Store:
                     current = self._decode(existing)
                     if current.expected_uid and incoming.expected_uid and current.expected_uid != incoming.expected_uid:
                         raise ValueError("Account identity conflict; existing binding preserved")
-                    # Re-initializing built-ins must never erase imported bindings or user settings.
+                    # Re-initializing built-ins must never erase imported bindings or
+                    # user settings. A stored config that predates the lottery field
+                    # was never user-settable, so it adopts the built-in default.
                     if incoming.source == "builtin":
+                        if "lottery" not in json.loads(existing["config"]) and incoming.lottery != "off":
+                            db.execute("UPDATE sites SET config=? WHERE id=?",
+                                       (json.dumps(asdict(replace(current, lottery=incoming.lottery))),
+                                        current.id))
                         continue
                     incoming = replace(current, name=incoming.name, enabled=incoming.enabled,
                                        expected_uid=current.expected_uid or incoming.expected_uid,
@@ -264,7 +275,7 @@ class Store:
         return len(sites)
 
     def update_site(self, identifier: str, **changes) -> SiteConfig:
-        if not changes or set(changes) - {"enabled", "login_method", "login_surface", "solver"}:
+        if not changes or set(changes) - {"enabled", "login_method", "login_surface", "solver", "lottery"}:
             raise ValueError("Unsupported configuration update")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -287,6 +298,7 @@ class Store:
                 raise KeyError("Unknown site")
             db.execute("DELETE FROM receipts WHERE site_id=?", (identifier,))
             db.execute("DELETE FROM cooldowns WHERE site_id=?", (identifier,))
+            db.execute("DELETE FROM lotteries WHERE site_id=?", (identifier,))
             db.execute("DELETE FROM sites WHERE id=?", (identifier,))
 
     def bind_identity(self, identifier: str, uid: str) -> SiteConfig:
@@ -407,3 +419,31 @@ class Store:
             rows = db.execute("""SELECT site_id,state,message,day,reward,reward_unit,updated_at
                                  FROM receipts ORDER BY updated_at""").fetchall()
         return {row["site_id"]: {k: row[k] for k in row.keys() if k != "site_id"} for row in rows}
+
+    def record_lottery(self, site_id: str, uid: str, day: str, report: dict, now: float) -> None:
+        """One report per site and day; a later run replaces the same day's copy."""
+        if not isinstance(report, dict) or not isinstance(day, str) or not day:
+            raise ValueError("Invalid lottery report")
+        try:
+            payload = json.dumps(report, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid lottery report") from None
+        with self._connection() as db:
+            db.execute("""INSERT INTO lotteries(site_id,uid,day,report,updated_at)
+                       VALUES(?,?,?,?,?) ON CONFLICT(site_id,uid,day) DO UPDATE SET
+                       report=excluded.report,updated_at=excluded.updated_at""",
+                       (site_id, uid, day, payload, now))
+
+    def latest_lotteries(self) -> dict[str, dict]:
+        with self._connection() as db:
+            rows = db.execute("""SELECT site_id,report FROM lotteries
+                                 ORDER BY updated_at""").fetchall()
+        reports = {}
+        for row in rows:
+            try:
+                report = json.loads(row["report"])
+            except ValueError:
+                continue
+            if isinstance(report, dict):
+                reports[row["site_id"]] = report
+        return reports

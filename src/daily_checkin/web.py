@@ -29,6 +29,7 @@ class SiteUpdate(BaseModel):
     login_method: Literal["manual", "linuxdo", "github", "rainyun-auto", "sub2api-auto"] | None = None
     login_surface: Literal["dedicated", "daily"] | None = None
     solver: Literal["none", "solverq", "pigeon"] | None = None
+    lottery: Literal["off", "bonus", "free", "paid"] | None = None
 
 
 class Worker:
@@ -167,11 +168,15 @@ def create_app(data_dir: Path, *, runner=None, relay=None, reader_app=None, read
                 return JSONResponse({"detail": "Local session authorization required"}, status_code=403)
         return _harden(await call_next(request))
 
-    def site_view(site, latest):
+    def site_view(site, latest, lotteries):
         return {key: getattr(site, key) for key in (
             "id", "name", "origin", "family", "enabled", "login_method", "login_surface", "solver",
             "timezone", "timezone_verified", "source"
-        )} | {"bound": site.expected_uid is not None, "last_result": latest.get(site.id)}
+        )} | {
+            "bound": site.expected_uid is not None, "last_result": latest.get(site.id),
+            "lottery": getattr(site, "lottery", "off"),
+            "lottery_report": lotteries.get(site.id),
+        }
 
     def require_site(identifier):
         try:
@@ -190,7 +195,8 @@ def create_app(data_dir: Path, *, runner=None, relay=None, reader_app=None, read
     @app.get("/api/sites")
     def sites():
         latest = store.latest_results()
-        return {"sites": [site_view(site, latest) for site in store.list_sites()]}
+        lotteries = store.latest_lotteries()
+        return {"sites": [site_view(site, latest, lotteries) for site in store.list_sites()]}
 
     @app.get("/api/job")
     def job():
@@ -217,7 +223,7 @@ def create_app(data_dir: Path, *, runner=None, relay=None, reader_app=None, read
             site = store.update_site(identifier, **payload.model_dump(exclude_none=True))
         except ValueError:
             raise HTTPException(422, "Invalid configuration update") from None
-        return site_view(site, store.latest_results())
+        return site_view(site, store.latest_results(), store.latest_lotteries())
 
     @app.delete("/api/sites/{identifier}")
     def remove(identifier: str):

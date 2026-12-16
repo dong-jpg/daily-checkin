@@ -24,6 +24,7 @@
 
       <nav class="tabs" role="tablist" aria-label="界面视图">
         <button id="view-dashboard" class="tab" type="button" role="tab" aria-selected="true">工作台</button>
+        <button id="view-overview" class="tab" type="button" role="tab" aria-selected="false">今日总览</button>
         <button id="view-manage" class="tab" type="button" role="tab" aria-selected="false">站点管理</button>
       </nav>
 
@@ -98,6 +99,25 @@
         </div>
       </section>
     </div>
+
+    <section id="overview-view" hidden aria-labelledby="overview-heading">
+      <div class="toolbar">
+        <h2 id="overview-heading" class="toolbar-title">今日总览</h2>
+      </div>
+      <p class="scope-note">按各站点自己的时区计算「今天」；只统计启用站点，回执以站点确认为准。</p>
+
+      <section class="kpis" aria-label="今日汇总">
+        <div class="kpi kpi-static"><span class="kpi-num" id="ov-done">—</span><span class="kpi-label">签到成功</span></div>
+        <div class="kpi kpi-static"><span class="kpi-num" id="ov-failed">—</span><span class="kpi-label">签到失败</span></div>
+        <div class="kpi kpi-static"><span class="kpi-num" id="ov-pending">—</span><span class="kpi-label">今日未确认</span></div>
+        <div class="kpi kpi-static"><span class="kpi-num" id="ov-reward">—</span><span class="kpi-label">今日签到额度</span></div>
+        <div class="kpi kpi-static"><span class="kpi-num" id="ov-draws">—</span><span class="kpi-label">今日抽奖次数</span></div>
+        <div class="kpi kpi-static"><span class="kpi-num" id="ov-lottery-net">—</span><span class="kpi-label">抽奖净得</span></div>
+      </section>
+
+      <div class="list-caption"><span id="ov-caption">按站点查看今日结果</span></div>
+      <div id="ov-list" class="ov-list" aria-label="今日签到与抽奖结果"></div>
+    </section>
 
     <section id="manage-view" class="manage-view" hidden aria-labelledby="manage-heading">
       <div class="toolbar">

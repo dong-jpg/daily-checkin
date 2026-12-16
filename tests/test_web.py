@@ -98,6 +98,23 @@ def test_configuration_is_allowlisted(setup):
     assert client.patch("/api/sites/test", json={"expected_uid": "9"}, headers=headers).status_code == 422
 
 
+def test_lottery_preference_is_allowlisted_and_visible(setup):
+    client, _, headers = setup
+    assert client.patch("/api/sites/test", json={"lottery": "free"}, headers=headers).status_code == 200
+    assert client.get("/api/sites").json()["sites"][0]["lottery"] == "free"
+    assert client.patch("/api/sites/test", json={"lottery": "jackpot"}, headers=headers).status_code == 422
+
+
+def test_sites_listing_carries_the_day_s_lottery_report(setup, tmp_path):
+    client, _, _ = setup
+    store = Store(tmp_path)
+    store.record_lottery("test", "7", "2026-10-30",
+                         {"day": "2026-10-30", "draws": 2, "stopped": "done"}, 1000)
+    site = client.get("/api/sites").json()["sites"][0]
+    assert site["lottery"] == "off"
+    assert site["lottery_report"]["draws"] == 2
+
+
 def test_unknown_site_rejected_before_job_creation(setup):
     client, runner, headers = setup
     assert client.post("/api/run", json={"site_ids": ["missing"], "execute": True}, headers=headers).status_code == 404
