@@ -202,7 +202,7 @@
   }
 
   const PREFS = {
-    login_method: ["登录方式", [["manual", "手动登录"], ["linuxdo", "LinuxDO"], ["github", "GitHub"], ["rainyun-auto", "雨云密码"]]],
+    login_method: ["登录方式", [["manual", "手动登录"], ["linuxdo", "LinuxDO"], ["github", "GitHub"], ["rainyun-auto", "雨云密码"], ["sub2api-auto", "账号密码·sub2api"]]],
     login_surface: ["登录浏览器", [["dedicated", "专用浏览器"], ["daily", "日常浏览器 · 助手"]]],
     solver: ["验证服务", [["none", "不使用"], ["solverq", "SolverQ"], ["pigeon", "Pigeon"]]],
   };

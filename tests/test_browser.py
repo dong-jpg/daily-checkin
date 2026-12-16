@@ -1854,3 +1854,100 @@ def test_api_session_stays_on_playwright_when_the_chromedriver_channel_is_select
     # Playwright transport even while the check-in click runs on ChromeDriver.
     assert len(runtime.launches) == 1
     assert runtime.launches[0][1]["service_workers"] == "allow"
+
+
+SUB2API_SITE = SiteConfig("k40", "K40", "https://k40.shengqainbang.cn", family="sub2api",
+                          user_path="/api/v1/auth/me", checkin_path="/api/v1/check-in",
+                          status_path="/api/v1/check-in/status", page_path="/check-in",
+                          login_method="sub2api-auto")
+SUB2API_PAGE = SUB2API_SITE.origin + SUB2API_SITE.page_path
+
+
+def sub2api_transport(page=None):
+    return browser_module().BrowserTransport(SUB2API_SITE, page or FakePage(url=SUB2API_PAGE))
+
+
+def test_sub2api_auto_login_arms_the_guard_and_keeps_the_token_in_the_page(monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_K40_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_K40_PASSWORD", "fixture-password")
+    page = FakePage(url=SUB2API_PAGE)
+    page.result = {"status": 200, "code": 0, "stored": True}
+    instance = sub2api_transport(page)
+    seen = {}
+    original = page.evaluate
+
+    def spy(source, payload=None):
+        seen["armed"], seen["payload"], seen["script"] = instance._login_mode, payload, source
+        return original(source, payload)
+
+    page.evaluate = spy
+    assert instance.sub2api_auto_login() == "logged_in"
+    # The login POST only passes the request guard while the action arms it.
+    assert seen["armed"] is True
+    assert instance._login_mode is False
+    assert seen["payload"]["login_url"] == "https://k40.shengqainbang.cn/api/v1/auth/login"
+    assert seen["payload"]["account"] == "account@example.test"
+    assert seen["payload"]["password"] == "fixture-password"
+    # The token stays in the site's own localStorage; it never returns to Python.
+    assert "localStorage.setItem('auth_token'" in seen["script"]
+    assert "access_token" not in seen["payload"]
+
+
+def test_sub2api_auto_login_fails_closed_without_credentials(monkeypatch):
+    monkeypatch.delenv("DAILY_CHECKIN_K40_ACCOUNT", raising=False)
+    monkeypatch.delenv("DAILY_CHECKIN_K40_PASSWORD", raising=False)
+    page = FakePage(url=SUB2API_PAGE)
+    instance = sub2api_transport(page)
+    with pytest.raises(CheckinError) as caught:
+        instance.sub2api_auto_login()
+    assert caught.value.state == "needs_verification"
+    assert page.evaluations == []
+    # A missing pair still consumes the single attempt for this session.
+    assert instance._auto_login_used is True
+
+
+def test_sub2api_auto_login_is_attempted_once_per_session(monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_K40_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_K40_PASSWORD", "fixture-password")
+    page = FakePage(url=SUB2API_PAGE)
+    page.result = {"status": 200, "code": 0, "stored": True}
+    instance = sub2api_transport(page)
+    assert instance.sub2api_auto_login() == "logged_in"
+    with pytest.raises(CheckinError) as caught:
+        instance.sub2api_auto_login()
+    assert caught.value.state == "needs_verification"
+
+
+@pytest.mark.parametrize("result", [
+    None, "text", {"stored": True, "status": 401, "code": 0},
+    {"stored": False, "status": 200, "code": 0},
+    {"stored": True, "status": 200, "code": 401},
+    {"stored": True, "status": 200, "code": 0, "token": "leaked-secret"},
+])
+def test_sub2api_auto_login_rejects_unrecognized_responses(result, monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_K40_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_K40_PASSWORD", "fixture-password")
+    page = FakePage(url=SUB2API_PAGE)
+    page.result = result
+    instance = sub2api_transport(page)
+    with pytest.raises(CheckinError) as caught:
+        instance.sub2api_auto_login()
+    assert caught.value.state == "needs_verification"
+
+
+def test_sub2api_auto_login_restores_the_guard_after_a_failed_call(monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_K40_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_K40_PASSWORD", "fixture-password")
+    page = FakePage(url=SUB2API_PAGE)
+    page.error = RuntimeError("login-boom " + SECRET)
+    instance = sub2api_transport(page)
+    with pytest.raises(CheckinError) as caught:
+        instance.sub2api_auto_login()
+    assert caught.value.state == "needs_verification"
+    assert caught.value.__suppress_context__
+    assert instance._login_mode is False
+
+
+def test_sub2api_auto_login_is_closed_to_other_site_families():
+    with pytest.raises(ValueError):
+        transport().sub2api_auto_login()

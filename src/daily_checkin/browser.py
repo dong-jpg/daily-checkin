@@ -393,6 +393,37 @@ _RAINYUN_API = r"""async (p) => {
 #: The API surface the page channel may call: a bounded path plus one bounded
 #: query. RainyunWebClient builds only these shapes.
 _RAINYUN_API_PATH = re.compile(r"/[A-Za-z0-9_./-]{1,100}(?:\?[A-Za-z0-9_=&.-]{1,80})?")
+#: The sub2api password login: one POST to the family's own auth endpoint. The
+#: token the site returns is stored only in the site's own localStorage -- the
+#: same key its SPA uses -- so no secret is ever returned to Python.
+_SUB2API_LOGIN = r"""async (p) => {
+    const response = await fetch(p.login_url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: JSON.stringify({email: p.account, password: p.password}),
+    });
+    let parsed = null;
+    try { parsed = await response.json(); } catch (error) {}
+    const data = parsed && typeof parsed === 'object' ? parsed.data : null;
+    const token = data && typeof data.access_token === 'string'
+        && data.access_token.length > 16 ? data.access_token : null;
+    if (response.status === 200 && parsed && parsed.code === 0 && token) {
+        localStorage.setItem('auth_token', token);
+        if (typeof data.refresh_token === 'string' && data.refresh_token.length > 16)
+            localStorage.setItem('refresh_token', data.refresh_token);
+        if (typeof data.expires_in === 'number' && data.expires_in > 0)
+            localStorage.setItem('token_expires_at', String(Date.now() + data.expires_in * 1000));
+        if (data.user && typeof data.user === 'object')
+            localStorage.setItem('auth_user', JSON.stringify(data.user));
+        return {status: response.status, code: parsed.code, stored: true};
+    }
+    return {status: response.status,
+            code: parsed ? parsed.code : null,
+            message: parsed && typeof parsed.message === 'string'
+                ? parsed.message.slice(0, 200) : null,
+            stored: false};
+}"""
 _BROWSER_CHANNEL = "DAILY_CHECKIN_BROWSER_CHANNEL"
 _BROWSER_HEADLESS = "DAILY_CHECKIN_BROWSER_HEADLESS"
 _BROWSER_NO_SANDBOX = "DAILY_CHECKIN_BROWSER_NO_SANDBOX"
@@ -1085,6 +1116,42 @@ class BrowserTransport:
         finally:
             self._login_mode, self._dom_grants = previous_mode, previous_grants
 
+    def sub2api_auto_login(self) -> str:
+        """One password login against the family's own auth endpoint.
+
+        The credentials come only from the environment (sub2api_login); the
+        token the site returns is stored by the page action in the site's own
+        localStorage and is never handed back to Python.
+        """
+        from . import sub2api_login
+
+        self._assert_origin()
+        if self.site.family != "sub2api":
+            raise ValueError("The password login action is only available to the sub2api family")
+        if self._auto_login_used:
+            raise CheckinError("needs_verification", "Auto login was already attempted in this session")
+        self._auto_login_used = True
+        pair = sub2api_login.credentials(self.site.id)
+        if pair is None:
+            raise CheckinError("needs_verification", "Auto login needs credentials in the environment")
+        account, password = pair
+        previous_mode = self._login_mode
+        self._login_mode = True
+        try:
+            try:
+                raw = self.page.evaluate(_SUB2API_LOGIN, {
+                    "login_url": self.origin + sub2api_login.LOGIN_PATH,
+                    "account": account, "password": password})
+            except Exception:
+                raise CheckinError("needs_verification", "The login request did not complete") from None
+            if (not isinstance(raw, dict) or set(raw) - {"status", "code", "stored", "message"}
+                    or raw.get("stored") is not True
+                    or raw.get("status") != 200 or raw.get("code") != 0):
+                raise CheckinError("needs_verification", "The login was not confirmed")
+            return "logged_in"
+        finally:
+            self._login_mode = previous_mode
+
     def _rainyun_login_settle(self) -> bool:
         from .rainyun import CAP_WIDGET
 
@@ -1476,7 +1543,7 @@ class BrowserFactory:
     def login(self, site: SiteConfig, *, timeout: int = 300) -> Identity:
         if type(timeout) is not int or not 1 <= timeout <= 3600:
             raise ValueError("Invalid login timeout")
-        if site.login_method not in {"manual", "linuxdo", "github", "rainyun-auto"}:
+        if site.login_method not in {"manual", "linuxdo", "github", "rainyun-auto", "sub2api-auto"}:
             raise ValueError("Unsupported login method")
         with self._session(site, headless=False, login_mode=True) as instance:
             deadline = time.monotonic() + timeout
@@ -1486,6 +1553,13 @@ class BrowserFactory:
                 try:
                     instance.auto_login()
                     instance.open_checkin_page()
+                except CheckinError:
+                    pass
+            elif site.login_method == "sub2api-auto":
+                # One environment-credential attempt; a rejected password or a
+                # missing pair leaves the open window for the person to finish.
+                try:
+                    instance.sub2api_auto_login()
                 except CheckinError:
                     pass
             elif site.login_method != "manual":

@@ -26,7 +26,7 @@ class RunRequest(BaseModel):
 class SiteUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: StrictBool | None = None
-    login_method: Literal["manual", "linuxdo", "github", "rainyun-auto"] | None = None
+    login_method: Literal["manual", "linuxdo", "github", "rainyun-auto", "sub2api-auto"] | None = None
     login_surface: Literal["dedicated", "daily"] | None = None
     solver: Literal["none", "solverq", "pigeon"] | None = None
 

@@ -159,6 +159,23 @@ $DataDir = Join-Path $env:LOCALAPPDATA "DailyCheckin"
   没装、识别不了或被 `DAILY_CHECKIN_RAINYUN_SLIDER=0` 关闭时失败关闭，提示手动登录一次。
 - 回执里的奖励是脚本实际领取的「500 积分」选项，不是余额差推算。
 
+### sub2api 站点的账号密码自动登录（k40 等）
+
+sub2api 家族（k40、100xlabs）的会话令牌存在站点自己的 localStorage 里，过期后整个站点变成
+`needs_login`。站点把 `登录方式` 选成 `sub2api-auto`（k40 默认即是）并在环境变量里放一对凭据后，
+过期时每个浏览器会话会自动重登**一次**：
+
+```powershell
+# 站点 id 大写、非字母数字转下划线:k40 -> DAILY_CHECKIN_K40_*
+$env:DAILY_CHECKIN_K40_ACCOUNT = "你的邮箱"
+$env:DAILY_CHECKIN_K40_PASSWORD = "你的密码"
+```
+
+- 登录是一次对站点自己 `POST /api/v1/auth/login` 的请求，凭据只从环境变量读取；
+- 返回的令牌只写进站点自己的 localStorage（和它自己的 SPA 存放位置相同），不回传 Python、
+  不进数据库、不进日志；
+- 登录失败（密码改了、凭据没配）就维持 `needs_login`，和手动登录一样需要人来处理。
+
 ### Altare（第 19 个内置站点）
 
 Altare 控制台的每日奖励页（`/billing/rewards/daily`）每个 **UTC 日**、每个账号只能在一个

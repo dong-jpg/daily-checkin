@@ -200,6 +200,22 @@ class SiteAdapter:
             uid = candidate
         return uid
 
+    def _auto_login(self) -> bool:
+        """One environment-credential login, attempted at most once per session."""
+        if self.site.family != "sub2api" or self.site.login_method != "sub2api-auto":
+            return False
+        from . import sub2api_login
+
+        if not sub2api_login.configured(self.site.id):
+            return False
+        action = getattr(self.transport, "sub2api_auto_login", None)
+        if action is None:
+            return False
+        try:
+            return action() == "logged_in"
+        except Exception:
+            return False
+
     def identity(self) -> Identity:
         if self.site.family not in _FAMILIES:
             raise _error("unsupported")
@@ -209,7 +225,14 @@ class SiteAdapter:
         response = self._request("GET", path)
         problem = _response_problem(response, None)
         if problem:
-            raise _error(problem.state, problem.retry_after)
+            # An expired session is the normal case after days of idle; one
+            # credential login from the environment may bring it back, and a
+            # failure leaves the needs_login verdict untouched.
+            if problem.state == "needs_login" and self._auto_login():
+                response = self._request("GET", path)
+                problem = _response_problem(response, None)
+            if problem:
+                raise _error(problem.state, problem.retry_after)
         body = _json_object(response)
         if response.status != 200 or not self._envelope_ok(body):
             raise _error("needs_login")

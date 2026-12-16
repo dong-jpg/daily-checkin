@@ -218,6 +218,22 @@ or XDG_DATA_HOME/daily-checkin (fallback ~/.local/share/daily-checkin) on POSIX.
 init loads built-ins, import merges backup metadata, run defaults read-only.
 Use module invocation in scripts, no global interpreter mutation.
 
+## Sub2api password login
+
+`login_method="sub2api-auto"` (k40 defaults to it) lets an expired sub2api
+session recover once per browser session: `SiteAdapter.identity()` sees the
+401, calls `BrowserTransport.sub2api_auto_login()`, and retries the identity
+request once. The credentials come only from
+`DAILY_CHECKIN_<ID>_ACCOUNT` / `_PASSWORD` (sub2api_login.py; the site id
+uppercased, non-alphanumerics to underscores) and never reach the store, the
+UI or the logs. The one request is the family's own `POST
+/api/v1/auth/login` (already in the browser guard's login allowlist), and the
+returned token is stored by the fixed page action in the site's own
+localStorage keys (`auth_token`, `refresh_token`, `token_expires_at`,
+`auth_user`) — nothing secret is returned to Python. A missing pair, a
+rejected password or a second attempt in the same session fails closed to
+`needs_verification` / `needs_login`; manual login stays the fallback.
+
 ## Rainyun page family
 
 `rainyun` is the only family with no HTTP routes at all: `user_path`,

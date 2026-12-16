@@ -118,6 +118,75 @@ def test_identity_mismatch_is_distinct_and_does_not_expose_the_user():
         adapter.identity()
     assert error.value.state == "identity_mismatch"
     assert "43" not in str(error.value)
+
+
+class AutoLoginTransport(Transport):
+    """A sub2api transport whose session comes back after one credential login."""
+
+    def __init__(self, *responses, outcome="logged_in"):
+        super().__init__(*responses)
+        self.logins = 0
+        self.outcome = outcome
+
+    def sub2api_auto_login(self):
+        self.logins += 1
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def sub2api_adapter(transport, **changes):
+    from daily_checkin.adapters import SiteAdapter
+
+    adapter = SiteAdapter(site_for("sub2api", **changes), transport)
+    adapter._current_day = lambda: DAY
+    return adapter
+
+
+def test_identity_recovers_an_expired_session_with_one_auto_login(monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_FIXTURE_SITE_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_FIXTURE_SITE_PASSWORD", "fixture-password")
+    transport = AutoLoginTransport(
+        reply({"code": 401, "message": "unauthorized"}, status=401),
+        reply({"code": 0, "data": {"id": 42}}))
+    adapter = sub2api_adapter(transport, login_method="sub2api-auto")
+    assert adapter.identity().uid == "42"
+    assert transport.logins == 1
+
+
+def test_identity_does_not_auto_login_without_the_opt_in(monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_FIXTURE_SITE_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_FIXTURE_SITE_PASSWORD", "fixture-password")
+    transport = AutoLoginTransport(reply({"code": 401, "message": "unauthorized"}, status=401))
+    adapter = sub2api_adapter(transport, login_method="manual")
+    with pytest.raises(CheckinError) as error:
+        adapter.identity()
+    assert error.value.state == "needs_login"
+    assert transport.logins == 0
+
+
+def test_identity_auto_login_failure_keeps_the_needs_login_verdict(monkeypatch):
+    monkeypatch.setenv("DAILY_CHECKIN_FIXTURE_SITE_ACCOUNT", "account@example.test")
+    monkeypatch.setenv("DAILY_CHECKIN_FIXTURE_SITE_PASSWORD", "fixture-password")
+    transport = AutoLoginTransport(
+        reply({"code": 401, "message": "unauthorized"}, status=401),
+        outcome=CheckinError("needs_verification", "rejected"))
+    adapter = sub2api_adapter(transport, login_method="sub2api-auto")
+    with pytest.raises(CheckinError) as error:
+        adapter.identity()
+    assert error.value.state == "needs_login"
+    assert transport.logins == 1
+
+
+def test_auto_login_is_not_attempted_without_credentials(monkeypatch):
+    monkeypatch.delenv("DAILY_CHECKIN_FIXTURE_SITE_ACCOUNT", raising=False)
+    monkeypatch.delenv("DAILY_CHECKIN_FIXTURE_SITE_PASSWORD", raising=False)
+    transport = AutoLoginTransport(reply({"code": 401, "message": "unauthorized"}, status=401))
+    adapter = sub2api_adapter(transport, login_method="sub2api-auto")
+    with pytest.raises(CheckinError) as error:
+        adapter.identity()
+    assert error.value.state == "needs_login"
+    assert transport.logins == 0
     assert "fixture-secret" not in str(error.value)
     assert "private@" not in str(error.value)
 
